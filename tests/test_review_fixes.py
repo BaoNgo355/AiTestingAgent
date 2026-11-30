@@ -493,3 +493,118 @@ def test_progress_reporting_output_and_experiment_edge_cases(tmp_path: Path, mon
     # Config ignores empty non-nullable env var
     cfg_env = load_config(env={"AITEST_TIMEOUT_SEC": ""})
     assert cfg_env.timeout_sec == 120
+
+
+def test_pass2_mutation_import_pkg_mod_and_quality_guard_and_runner_fixes(tmp_path: Path, monkeypatch) -> None:
+    # 1. Mutation worker: `import pkg.mod; pkg.mod.fn()` không bị AttributeError làm điểm 100% ảo
+    pkg = tmp_path / "mypkg"
+    pkg.mkdir()
+    src = pkg / "calc2.py"
+    src.write_text(
+        "def is_big(x: int) -> bool:\n"
+        "    if x >= 10:\n"
+        "        return True\n"
+        "    return False\n",
+        encoding="utf-8",
+    )
+    tst = tmp_path / "test_calc2.py"
+    tst.write_text(
+        "import mypkg.calc2\n\n"
+        "def test_big():\n"
+        "    assert mypkg.calc2.is_big(20) is True\n",
+        encoding="utf-8",
+    )
+    res_mut = run_mutation_testing(target_file=src, test_file=tst, config=AitestConfig(), project_root=tmp_path)
+    assert res_mut.mutation_available is True
+    assert res_mut.mutation_survived is not None and res_mut.mutation_survived >= 1
+    assert any(m.line == 2 and ">= -> >" in m.mutation for m in res_mut.survived_mutants)
+
+    # 2. Quality Guard: không cho xóa assert khi test cũ đã có pytest.raises(..., match=...)
+    old_match = (
+        "import pytest\n\n"
+        "def test_f():\n"
+        "    assert 1 + 2 == 3\n"
+        "    with pytest.raises(ValueError, match='err'):\n"
+        "        fail()\n"
+    )
+    dropped_assert = (
+        "import pytest\n\n"
+        "def test_f():\n"
+        "    with pytest.raises(ValueError, match='err'):\n"
+        "        fail()\n"
+    )
+    assert check_quality_guard(old_match, dropped_assert).passed is False
+
+    # Quality Guard: cho phép `assert "" in split_csv("a,,b")` (vế phải không phải str literal)
+    col_assert = (
+        "def test_csv():\n"
+        "    assert '' in split_csv('a,,b')\n"
+    )
+    assert check_quality_guard("", col_assert).passed is True
+
+    # 3. Runner: footer `=== short test summary info ===` không che lấp SOURCE_ERROR ở section cuối
+    svc = tmp_path / "svc.py"
+    svc.write_text("def boom():\n    return 1 / 0\n", encoding="utf-8")
+    t_svc = tmp_path / "test_svc.py"
+    t_svc.write_text("def test_a():\n    assert 1 == 2\ndef test_b():\n    boom()\n", encoding="utf-8")
+    multi_out = (
+        "___ test_a ___\n"
+        "test_svc.py:2: in test_a\n"
+        "    assert 1 == 2\n"
+        "E   AssertionError: assert 1 == 2\n"
+        "___ test_b ___\n"
+        "test_svc.py:4: in test_b\n"
+        "    boom()\n"
+        "svc.py:2: in boom\n"
+        "    return 1 / 0\n"
+        "E   ZeroDivisionError: division by zero\n"
+        "=== short test summary info ===\n"
+        "FAILED test_svc.py::test_a - AssertionError: assert 1 == 2\n"
+        "FAILED test_svc.py::test_b - ZeroDivisionError: division by zero\n"
+    )
+    cat_multi, _ = classify_pytest_error(
+        exit_code=1,
+        stdout=multi_out,
+        stderr="",
+        target_file=svc,
+        test_file=t_svc,
+    )
+    assert cat_multi == ErrorCategory.SOURCE_ERROR
+
+    # Runner: `DID NOT RAISE <class 'SyntaxError'>` là TEST_FAILURE, không phải TEST_SYNTAX
+    cat_dnr, _ = classify_pytest_error(
+        exit_code=1,
+        stdout="test_svc.py:2: Failed: DID NOT RAISE <class 'SyntaxError'>\n",
+        stderr="",
+        target_file=svc,
+        test_file=t_svc,
+    )
+    assert cat_dnr == ErrorCategory.TEST_FAILURE
+
+    # 4. backup_file chặn path traversal `..`
+    bak = backup_file(svc, backup_root=tmp_path / ".bak", run_id="..")
+    assert bak is not None
+    assert (tmp_path / ".bak").resolve() in bak.resolve().parents
+
+    # 5. .env có BOM UTF-8 vẫn đọc đúng GEMINI_API_KEY
+    dotenv_bom = tmp_path / ".env"
+    dotenv_bom.write_bytes(b"\xef\xbb\xbfGEMINI_API_KEY=bom-secret-key\n")
+    cfg_bom = load_config(dotenv_path=dotenv_bom)
+    assert cfg_bom.llm.api_key == "bom-secret-key"
+
+    # 6. test_file=None luôn resolve theo project_root, không bị file trùng tên ở CWD chiếm chỗ
+    other_cwd = tmp_path / "other_cwd"
+    (other_cwd / "tests").mkdir(parents=True)
+    (other_cwd / "tests" / "test_svc.py").write_text("def test_wrong_cwd():\n    assert False\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "tests" / "test_svc.py").write_text("def test_right_root():\n    assert True\n", encoding="utf-8")
+    monkeypatch.chdir(other_cwd)
+    rr_root = run_tests(
+        target_file=svc,
+        config=AitestConfig(),
+        project_root=tmp_path,
+        enable_coverage=False,
+        enable_mutation=False,
+    )
+    assert rr_root.all_tests_passed is True
+    assert Path(rr_root.test_file).resolve() == (tmp_path / "tests" / "test_svc.py").resolve()

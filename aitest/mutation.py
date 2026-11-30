@@ -416,7 +416,8 @@ _PRELOAD_NAMES = json.loads(sys.argv[5])
 _INFERRED_MOD = sys.argv[6]
 
 _mod_parts = _INFERRED_MOD.split(".")
-_INFERRED_PARENTS = {".".join(_mod_parts[:i]) for i in range(1, len(_mod_parts))}
+_INFERRED_PARENTS_LIST = [".".join(_mod_parts[:i]) for i in range(1, len(_mod_parts))]
+_INFERRED_PARENTS = set(_INFERRED_PARENTS_LIST)
 
 _KEEP_PREFIXES = ("pytest", "_pytest", "pluggy", "iniconfig", "packaging", "py.")
 _BASE_MODULES = set(sys.modules.keys())
@@ -465,6 +466,13 @@ while True:
             _evict_stale_modules()
             importlib.invalidate_caches()
             linecache.clearcache()
+            parent_mod = None
+            for parent_name in _INFERRED_PARENTS_LIST:
+                try:
+                    parent_mod = importlib.import_module(parent_name)
+                except Exception:
+                    parent_mod = None
+                    break
             spec = importlib.util.spec_from_file_location(_INFERRED_MOD, _SANDBOX_TARGET)
             if spec is None or spec.loader is None:
                 rc = 1
@@ -472,6 +480,8 @@ while True:
                 mod = importlib.util.module_from_spec(spec)
                 for mod_name in _PRELOAD_NAMES:
                     sys.modules[mod_name] = mod
+                if parent_mod is not None and len(_mod_parts) >= 2:
+                    setattr(parent_mod, _mod_parts[-1], mod)
                 spec.loader.exec_module(mod)
                 rc = int(
                     pytest.main(
@@ -961,7 +971,7 @@ def _run_mutmut_engine(
             check=False,
         )
         res_proc = subprocess.run(
-            [mutmut_bin, "results"],
+            [mutmut_bin, "results", "--all", "true"],
             cwd=str(sandbox_root),
             env=env,
             capture_output=True,
@@ -969,7 +979,17 @@ def _run_mutmut_engine(
             timeout=30.0,
             check=False,
         )
-        if run_proc.returncode not in (0, 2) and res_proc.returncode != 0:
+        if res_proc.returncode != 0 and not res_proc.stdout.strip():
+            res_proc = subprocess.run(
+                [mutmut_bin, "results"],
+                cwd=str(sandbox_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+        if run_proc.returncode not in (0, 2) and (res_proc.returncode != 0 or not res_proc.stdout.strip()):
             raise RuntimeError(
                 f"mutmut exited with code {run_proc.returncode}: {run_proc.stderr.strip()}"
             )

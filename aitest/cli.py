@@ -11,6 +11,7 @@ from typing import Any, Literal, Optional
 import typer
 import yaml
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 
 from aitest import __version__
@@ -51,7 +52,7 @@ def _version_callback(value: bool) -> None:
 
 
 def _fail_with_error(message: str, code: int = 1) -> None:
-    err_console.print(f"[bold red]Lỗi:[/bold red] {message}")
+    err_console.print(f"[bold red]Lỗi:[/bold red] {escape_markup(message)}")
     raise typer.Exit(code=code)
 
 

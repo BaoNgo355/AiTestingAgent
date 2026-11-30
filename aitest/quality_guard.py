@@ -85,9 +85,14 @@ def _is_tautology_expr(test_expr: ast.AST) -> tuple[bool, str]:
             ):
                 return True, f"Tautology độ dài luôn không âm (`assert {_unparse(test_expr)}`)"
 
-        # 3c. assert "" in s hoặc assert x in [x, ...]
+        # 3c. assert "" in <chuỗi> hoặc assert x in [x, ...]
         if isinstance(op, ast.In):
-            if isinstance(left, ast.Constant) and left.value == "":
+            is_known_str = (
+                (isinstance(right, ast.Constant) and isinstance(right.value, str))
+                or isinstance(right, ast.JoinedStr)
+                or (isinstance(right, ast.Call) and isinstance(right.func, ast.Name) and right.func.id == "str")
+            )
+            if isinstance(left, ast.Constant) and left.value == "" and is_known_str:
                 return True, f"Tautology chuỗi rỗng luôn nằm trong chuỗi (`assert {_unparse(test_expr)}`)"
             if isinstance(right, (ast.List, ast.Tuple, ast.Set)):
                 left_dump = ast.dump(left, include_attributes=False)
@@ -572,9 +577,10 @@ def _analyze_function_assertion_diffs(
         )
 
     old_raw_count = len(old_fn.assertions)
+    old_eff_count = _effective_assert_count(old_fn.assertions)
     new_raw_count = len(new_fn.assertions)
     new_eff_count = _effective_assert_count(new_fn.assertions)
-    if new_raw_count < old_raw_count and new_eff_count < old_raw_count:
+    if new_raw_count < old_raw_count and new_eff_count < old_eff_count:
         reasons.append(
             f"Hàm `{old_fn.name}` bị giảm số câu lệnh kiểm tra "
             f"(trước: {old_raw_count}, sau: {new_raw_count})"
@@ -684,14 +690,17 @@ def check_quality_guard(
     if new_test_count == 0:
         reasons.append("File test mới không chứa bất kỳ hàm `test_*` nào")
 
-    # 2. Tổng số assert + pytest.raises không giảm (công nhận pytest.raises(..., match=...) tương đương thêm 1 kiểm tra message)
+    # 2. Tổng số assert + pytest.raises không giảm (so sánh đồng nhất trên effective count khi có pytest.raises(..., match=...))
+    old_effective_assert_count = sum(
+        _effective_assert_count(fn.assertions) for fn in old_analysis.test_functions
+    )
     new_effective_assert_count = sum(
         _effective_assert_count(fn.assertions) for fn in new_analysis.test_functions
     )
     if (
         old_assert_count > 0
         and new_assert_count < old_assert_count * cfg.min_assert_count_ratio
-        and new_effective_assert_count < old_assert_count * cfg.min_assert_count_ratio
+        and new_effective_assert_count < old_effective_assert_count * cfg.min_assert_count_ratio
     ):
         reasons.append(
             f"Tổng số câu lệnh kiểm tra (assert + pytest.raises) bị giảm từ {old_assert_count} xuống {new_assert_count}"

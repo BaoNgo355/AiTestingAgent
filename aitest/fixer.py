@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import copy
 import difflib
+import io
 import re
+import tokenize
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -13,6 +15,7 @@ from pydantic import BaseModel, Field
 from aitest.analyzer import analyze_test_code
 from aitest.config import AitestConfig
 from aitest.context import build_fix_prompts, build_targeted_fix_prompts
+from aitest.generator import _hoist_future_imports
 from aitest.llm.client import AntigravityClient
 from aitest.progress import NullProgressReporter, ProgressReporter
 from aitest.quality_guard import check_quality_guard
@@ -157,6 +160,28 @@ def _extract_targeted_test_context(
     return "\n\n".join(header_parts), "\n\n".join(failing_parts), matched_names
 
 
+def _indent_python_block(code: str, indent: str) -> str:
+    """Thụt lề một khối hàm Python mà không làm hỏng các dòng tiếp nối của chuỗi multiline."""
+    skip_lines: set[int] = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+            if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
+                for ln in range(tok.start[0] + 1, tok.end[0] + 1):
+                    skip_lines.add(ln)
+    except tokenize.TokenError:
+        pass
+
+    out_lines: list[str] = []
+    for idx, ln in enumerate(code.splitlines(), start=1):
+        if idx in skip_lines:
+            out_lines.append(ln)
+        elif ln.strip():
+            out_lines.append(f"{indent}{ln}")
+        else:
+            out_lines.append("")
+    return "\n".join(out_lines)
+
+
 def splice_fixed_test_functions(
     original_test_code: str,
     llm_patch_code: str,
@@ -222,19 +247,18 @@ def splice_fixed_test_functions(
                     if qname in target_set and qname in patch_funcs:
                         s_ln, e_ln = _node_span(item)
                         indent = " " * item.col_offset
-                        indented = "\n".join(
-                            (f"{indent}{ln}" if ln.strip() else "")
-                            for ln in patch_funcs[qname].splitlines()
-                        )
+                        indented = _indent_python_block(patch_funcs[qname], indent)
                         replacements.append((s_ln, e_ln, indented))
                         replaced_names.add(qname)
 
     for s_ln, e_ln, replacement_block in sorted(replacements, key=lambda r: r[0], reverse=True):
         lines[s_ln - 1 : e_ln] = replacement_block.splitlines()
 
-    if new_imports:
+    future_imports = [imp for imp in new_imports if imp.startswith("from __future__ import ")]
+    regular_imports = [imp for imp in new_imports if not imp.startswith("from __future__ import ")]
+    if regular_imports:
         insert_idx = last_import_end
-        lines[insert_idx:insert_idx] = new_imports
+        lines[insert_idx:insert_idx] = regular_imports
 
     # Nếu LLM sinh thêm hàm test mới ngoài danh sách hàm cũ, nối thêm vào cuối file
     orig_test_names = {
@@ -248,6 +272,8 @@ def splice_fixed_test_functions(
         if "." not in fname and fname not in orig_test_names and fname not in replaced_names
     ]
     result = "\n".join(lines).rstrip() + "\n"
+    if future_imports:
+        result = _hoist_future_imports(result, future_imports)
     if extra_blocks:
         result += "\n\n" + "\n\n".join(extra_blocks) + "\n"
     return result
@@ -303,15 +329,16 @@ def fix_test_file(
         if project_root
         else discover_project_root(validated_target)
     )
-    resolved_test = (
-        Path(test_file)
-        if test_file is not None
-        else resolve_test_file_path(
+    if test_file is not None:
+        resolved_test = Path(test_file)
+        if not resolved_test.is_absolute() and not resolved_test.exists():
+            resolved_test = root_dir / resolved_test
+    else:
+        resolved_test = resolve_test_file_path(
             validated_target, config.paths.tests_dir, project_root=root_dir
         )
-    )
-    if not resolved_test.is_absolute() and not resolved_test.exists():
-        resolved_test = root_dir / resolved_test
+        if not resolved_test.is_absolute():
+            resolved_test = root_dir / resolved_test
     resolved_test = resolved_test.resolve()
 
     if not resolved_test.is_file():

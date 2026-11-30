@@ -166,15 +166,16 @@ def run_agent_loop(
         if project_root
         else discover_project_root(validated_target)
     )
-    resolved_test = (
-        Path(test_file)
-        if test_file is not None
-        else resolve_test_file_path(
+    if test_file is not None:
+        resolved_test = Path(test_file)
+        if not resolved_test.is_absolute() and not resolved_test.exists():
+            resolved_test = root_dir / resolved_test
+    else:
+        resolved_test = resolve_test_file_path(
             validated_target, config.paths.tests_dir, project_root=root_dir
         )
-    )
-    if not resolved_test.is_absolute() and not resolved_test.exists():
-        resolved_test = root_dir / resolved_test
+        if not resolved_test.is_absolute():
+            resolved_test = root_dir / resolved_test
     resolved_test = resolved_test.resolve()
 
     effective_run_id = run_id or generate_run_id()
@@ -750,7 +751,7 @@ def run_agent_loop(
                 enable_mutation=False,
                 reporter=rep,
             )
-            if stop_reason.startswith("budget_exceeded:"):
+            if stop_reason.startswith("budget_exceeded:") or _budget_exceeded_reason() is not None:
                 judge_req = work_config.eval.judge_model or work_config.effective_model_label
                 meta_fb = Meta(
                     tool="aitest",

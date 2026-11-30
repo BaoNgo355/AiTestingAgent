@@ -267,10 +267,11 @@ def backup_file(
         return None
 
     raw_run_id = run_id or generate_run_id()
-    effective_run_id = re.sub(r"[^a-zA-Z0-9_.-]+", "_", raw_run_id).strip("_") or "run"
+    effective_run_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_run_id).strip("_") or "run"
     dest_dir = Path(backup_root) / effective_run_id
     if subdir:
-        dest_dir = dest_dir / subdir
+        safe_subdir = re.sub(r"[^a-zA-Z0-9_-]+", "_", subdir).strip("_") or "sub"
+        dest_dir = dest_dir / safe_subdir
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     backup_path = dest_dir / f"{src.name}.bak"

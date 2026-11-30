@@ -264,7 +264,7 @@ def _parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
     result: dict[str, str] = {}
     if not dotenv_path.is_file():
         return result
-    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in dotenv_path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -380,7 +380,7 @@ def load_config(
         resolved_config_path = cwd_yaml if cwd_yaml.is_file() else (project_root / "aitest.yaml")
 
     if resolved_config_path.is_file():
-        loaded = yaml.safe_load(resolved_config_path.read_text(encoding="utf-8"))
+        loaded = yaml.safe_load(resolved_config_path.read_text(encoding="utf-8-sig"))
         if isinstance(loaded, dict):
             yaml_data = loaded
 

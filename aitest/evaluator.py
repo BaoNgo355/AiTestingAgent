@@ -56,15 +56,16 @@ def evaluate_test_suite(
         if project_root
         else discover_project_root(validated_target)
     )
-    resolved_test = (
-        Path(test_file)
-        if test_file is not None
-        else resolve_test_file_path(
+    if test_file is not None:
+        resolved_test = Path(test_file)
+        if not resolved_test.is_absolute() and not resolved_test.exists():
+            resolved_test = root_dir / resolved_test
+    else:
+        resolved_test = resolve_test_file_path(
             validated_target, config.paths.tests_dir, project_root=root_dir
         )
-    )
-    if not resolved_test.is_absolute() and not resolved_test.exists():
-        resolved_test = root_dir / resolved_test
+        if not resolved_test.is_absolute():
+            resolved_test = root_dir / resolved_test
     resolved_test = resolved_test.resolve()
 
     if not resolved_test.is_file():

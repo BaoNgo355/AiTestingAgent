@@ -240,9 +240,12 @@ def _is_explicit_raise_at_frame(
 
 
 _FAILURE_SECTION_SPLIT_RE = re.compile(r"(?m)^_{3,}\s+.*?\s+_{3,}$")
+_PYTEST_FOOTER_BANNER_RE = re.compile(r"(?m)^={3,}\s+.*$")
 _ANY_EXC_RE = re.compile(
-    r"(?:^|\n)(?:E\s+)?([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception))\s*:\s*(.*)"
+    r"(?:^|\n)(?:E\s+)([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|StopIteration|StopAsyncIteration|GeneratorExit)(?:\s*:\s*(.*))?$"
 )
+_ANCHORED_SYNTAX_ERR_RE = re.compile(r"(?m)^(?:E\s+)?(SyntaxError|IndentationError|TabError)\s*:")
+_ANCHORED_IMPORT_ERR_RE = re.compile(r"(?m)^(?:E\s+)?(ModuleNotFoundError|ImportError)\s*:\s*(.+)")
 
 
 def _classify_single_traceback_section(
@@ -305,7 +308,7 @@ def _classify_single_traceback_section(
         if exc_matches:
             last_exc = exc_matches[-1]
             exc_name = last_exc.group(1)
-            exc_msg = last_exc.group(2).strip()
+            exc_msg = (last_exc.group(2) or "").strip()
             if _is_explicit_raise_at_frame(section_text, target_path, last_lineno):
                 return (
                     ErrorCategory.TEST_FAILURE,
@@ -358,29 +361,30 @@ def classify_pytest_error(
     target_path = Path(target_file)
 
     # 1. Kiểm tra trực tiếp cú pháp AST của file test và file nguồn
+    test_ast_ok = False
+    target_ast_ok = False
     if test_path.is_file():
         try:
             ast.parse(test_path.read_text(encoding="utf-8-sig"), filename=str(test_path))
+            test_ast_ok = True
         except (SyntaxError, IndentationError) as exc:
             return ErrorCategory.TEST_SYNTAX, f"Lỗi cú pháp trong file test '{test_path.name}': {exc}"
 
     if target_path.is_file():
         try:
             ast.parse(target_path.read_text(encoding="utf-8-sig"), filename=str(target_path))
+            target_ast_ok = True
         except (SyntaxError, IndentationError) as exc:
             return ErrorCategory.SOURCE_ERROR, f"Lỗi cú pháp trong file nguồn '{target_path.name}': {exc}"
 
-    # 2. Kiểm tra SyntaxError / IndentationError trong output pytest
-    if re.search(r"\b(SyntaxError|IndentationError|TabError)\b", combined):
+    # 2. Kiểm tra SyntaxError / IndentationError trong output pytest (chỉ khi dòng lỗi neo ở đầu dòng, tránh nhầm DID NOT RAISE <class 'SyntaxError'>)
+    if (not (test_ast_ok and target_ast_ok) or exit_code == 2) and _ANCHORED_SYNTAX_ERR_RE.search(combined):
         if target_path.name in combined and test_path.name not in combined:
             return ErrorCategory.SOURCE_ERROR, f"Lỗi cú pháp trong file nguồn '{target_path.name}'"
         return ErrorCategory.TEST_SYNTAX, "Phát hiện SyntaxError / IndentationError trong file test"
 
     # 3. Kiểm tra ImportError / ModuleNotFoundError -> phân biệt lỗi symbol trong module mục tiêu vs ENVIRONMENT_ERROR
-    import_match = re.search(
-        r"\b(ModuleNotFoundError|ImportError)\s*:\s*(.+)",
-        combined,
-    )
+    import_match = _ANCHORED_IMPORT_ERR_RE.search(combined)
     if import_match:
         err_kind = import_match.group(1)
         err_detail = import_match.group(2).strip()
@@ -398,9 +402,14 @@ def classify_pytest_error(
                     return ErrorCategory.TEST_FAILURE, f"ImportError từ module mục tiêu: {err_detail}"
         return ErrorCategory.ENVIRONMENT_ERROR, f"{err_kind}: {err_detail}"
 
-    # 4. Phân tích traceback theo từng section failure (nếu có nhiều failure)
+    # 4. Phân tích traceback theo từng section failure (cắt bỏ footer `=== short test summary info ===` / `warnings summary`)
     sections = _FAILURE_SECTION_SPLIT_RE.split(combined)
-    failure_sections = [s for s in sections[1:] if s.strip()] if len(sections) > 1 else [combined]
+    raw_sections = [s for s in sections[1:] if s.strip()] if len(sections) > 1 else [combined]
+    failure_sections: list[str] = []
+    for raw_sec in raw_sections:
+        cleaned_sec = _PYTEST_FOOTER_BANNER_RE.split(raw_sec, maxsplit=1)[0].strip()
+        if cleaned_sec:
+            failure_sections.append(cleaned_sec)
 
     classified_results: list[tuple[ErrorCategory, str | None]] = []
     for sec in failure_sections:
@@ -442,15 +451,16 @@ def run_tests(
         if project_root
         else discover_project_root(validated_target)
     )
-    resolved_test = (
-        Path(test_file)
-        if test_file is not None
-        else resolve_test_file_path(
+    if test_file is not None:
+        resolved_test = Path(test_file)
+        if not resolved_test.is_absolute() and not resolved_test.exists():
+            resolved_test = root_dir / resolved_test
+    else:
+        resolved_test = resolve_test_file_path(
             validated_target, config.paths.tests_dir, project_root=root_dir
         )
-    )
-    if not resolved_test.is_absolute() and not resolved_test.exists():
-        resolved_test = root_dir / resolved_test
+        if not resolved_test.is_absolute():
+            resolved_test = root_dir / resolved_test
     resolved_test = resolved_test.resolve()
 
     if not resolved_test.is_file():

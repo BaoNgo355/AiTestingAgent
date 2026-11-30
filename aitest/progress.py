@@ -216,7 +216,7 @@ class RichProgressReporter(ProgressReporter):
             ok = True
             try:
                 yield
-            except Exception:
+            except BaseException:
                 ok = False
                 raise
             finally:
@@ -237,7 +237,7 @@ class RichProgressReporter(ProgressReporter):
             ok = True
             try:
                 yield
-            except Exception:
+            except BaseException:
                 ok = False
                 raise
             finally:

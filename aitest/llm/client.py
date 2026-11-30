@@ -281,10 +281,18 @@ async def _run_sdk_turn_async(spec: SDKCallSpec) -> SDKTurnResult:
 
     with tempfile.TemporaryDirectory(prefix="aitest_sdk_", ignore_cleanup_errors=True) as tmp_dir:
         agent_cfg = build_sdk_agent_config(spec, app_data_dir=tmp_dir)
+        deadline = time.monotonic() + float(spec.timeout_sec)
+
+        def _remaining() -> float:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise asyncio.TimeoutError()
+            return rem
+
         async with Agent(config=agent_cfg) as agent:
             response = await asyncio.wait_for(
                 agent.chat(spec.full_prompt),
-                timeout=spec.timeout_sec,
+                timeout=_remaining(),
             )
 
             stop_reason = getattr(response, "stop_reason", None)
@@ -293,10 +301,13 @@ async def _run_sdk_turn_async(spec: SDKCallSpec) -> SDKTurnResult:
                     "Google Antigravity SDK dừng do hết quota (StopReason.QUOTA_EXHAUSTED)."
                 )
 
-            text = (await response.text()) or ""
+            text = (await asyncio.wait_for(response.text(), timeout=_remaining())) or ""
             structured: dict[str, Any] | None = None
             if spec.response_schema_model is not None:
-                raw_struct = await response.structured_output()
+                raw_struct = await asyncio.wait_for(
+                    response.structured_output(),
+                    timeout=_remaining(),
+                )
                 if isinstance(raw_struct, BaseModel):
                     structured = raw_struct.model_dump()
                 elif isinstance(raw_struct, dict):
