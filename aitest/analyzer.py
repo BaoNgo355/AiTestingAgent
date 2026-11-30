@@ -1,11 +1,14 @@
-"""Phân tích AST cho file mã nguồn mục tiêu và file unit test (SRS v2.3.0 §7 FR-02, FR-04 & §9.1)."""
+"""Phân tích AST cho file mã nguồn mục tiêu và file unit test (SRS v4.0.0 §7 FR-02, FR-04 & §9.1)."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
+
+Literal_AssertionKind = Literal["assert", "pytest_raises"]
 
 
 class ParameterInfo(BaseModel):
@@ -65,7 +68,7 @@ class SourceAnalysis(BaseModel):
             ret = f" -> {fn.return_annotation}" if fn.return_annotation else ""
             raises = f" [raises: {', '.join(fn.raised_exceptions)}]" if fn.raised_exceptions else ""
             lines.append(f"- Function `{prefix} {fn.name}{fn.signature_str}{ret}` (line {fn.lineno}){raises}")
-            if fn.docstring:
+            if fn.docstring and fn.docstring.strip():
                 first_doc = fn.docstring.strip().splitlines()[0]
                 lines.append(f"    Doc: {first_doc}")
             if fn.raise_conditions:
@@ -89,18 +92,12 @@ class SourceAnalysis(BaseModel):
 class AssertionInfo(BaseModel):
     """Thông tin một câu lệnh kiểm tra (`assert` hoặc `with pytest.raises(...)`) trong hàm test."""
 
-    kind: Literal_AssertionKind = "assert"  # type: ignore[valid-type]
+    kind: Literal_AssertionKind = "assert"
     lineno: int
     source: str
     ast_dump: str
     raised_exception: str | None = None
     has_match: bool = False
-
-
-from typing import Literal
-
-Literal_AssertionKind = Literal["assert", "pytest_raises"]
-AssertionInfo.model_rebuild()
 
 
 class TestFunctionInfo(BaseModel):
@@ -220,13 +217,28 @@ def _extract_parameters(args: ast.arguments) -> list[ParameterInfo]:
 
 def _format_signature(params: list[ParameterInfo]) -> str:
     parts: list[str] = []
+    has_posonly = any(p.kind == "positional_only" for p in params)
+    posonly_closed = False
+    has_var_pos = any(p.kind == "var_positional" for p in params)
+    kwonly_opened = False
+
     for p in params:
+        if has_posonly and not posonly_closed and p.kind != "positional_only":
+            parts.append("/")
+            posonly_closed = True
+        if p.kind == "keyword_only" and not has_var_pos and not kwonly_opened:
+            parts.append("*")
+            kwonly_opened = True
+
         item = p.name
         if p.annotation:
             item += f": {p.annotation}"
         if p.default is not None:
             item += f" = {p.default}"
         parts.append(item)
+
+    if has_posonly and not posonly_closed:
+        parts.append("/")
     return f"({', '.join(parts)})"
 
 
@@ -267,6 +279,9 @@ def _extract_raised_exceptions(
                 _walk_stmts(stmt.body, [*active_conds, test_str])
                 if stmt.orelse:
                     _walk_stmts(stmt.orelse, [*active_conds, f"not ({test_str})"])
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    _walk_stmts(case.body, active_conds)
             else:
                 for child_field in ("body", "orelse", "finalbody", "handlers"):
                     sub = getattr(stmt, child_field, None)
@@ -401,7 +416,7 @@ def analyze_source_file(
 ) -> SourceAnalysis:
     """Đọc và phân tích AST của file mã nguồn Python mục tiêu."""
     path = Path(file_path)
-    source = path.read_text(encoding="utf-8")
+    source = path.read_text(encoding="utf-8-sig")
     return analyze_source_code(source, file_path=path, project_root=project_root)
 
 
@@ -421,13 +436,29 @@ _SKIP_DECORATOR_KEYWORDS = (
     "unittest.expectedFailure",
 )
 
-_SKIP_CALL_NAMES = (
-    "pytest.skip",
-    "pytest.xfail",
-    " pytest.importorskip",
-    "skip",
-    "xfail",
+_BASE_SKIP_CALL_NAMES: frozenset[str] = frozenset(
+    {
+        "pytest.skip",
+        "pytest.xfail",
+        "pytest.importorskip",
+        "unittest.skip",
+    }
 )
+
+
+def _iter_func_body_nodes(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.AST]:
+    """Duyệt mọi node AST trong thân hàm mà KHÔNG đi sâu vào định nghĩa def/class lồng nhau."""
+    collected: list[ast.AST] = []
+    stack: list[ast.AST] = list(reversed(func_node.body))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        collected.append(node)
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            stack.append(child)
+    return collected
 
 
 def _is_pytest_raises_call(node: ast.AST) -> str | None:
@@ -438,6 +469,9 @@ def _is_pytest_raises_call(node: ast.AST) -> str | None:
     if func_str in ("pytest.raises", "raises"):
         if node.args:
             return _unparse_safe(node.args[0]) or "Exception"
+        for kw in node.keywords:
+            if kw.arg == "expected_exception":
+                return _unparse_safe(kw.value) or "Exception"
         return "Exception"
     return None
 
@@ -464,19 +498,28 @@ def _is_fixture_decorator(dec: ast.AST) -> bool:
     )
 
 
-def _detect_skip_markers(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+def _extract_skip_decorators(decorator_list: list[ast.expr]) -> list[str]:
     markers: list[str] = []
-    for dec in func_node.decorator_list:
+    for dec in decorator_list:
         dec_str = _unparse_safe(dec) or ""
         for kw in _SKIP_DECORATOR_KEYWORDS:
             if dec_str == kw or dec_str.startswith(f"{kw}("):
                 markers.append(f"@{dec_str}")
                 break
+    return markers
 
-    for sub in ast.walk(func_node):
+
+def _detect_skip_markers(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    extra_skip_calls: set[str] | None = None,
+) -> list[str]:
+    markers: list[str] = _extract_skip_decorators(func_node.decorator_list)
+    allowed_calls = _BASE_SKIP_CALL_NAMES | (extra_skip_calls or set())
+
+    for sub in _iter_func_body_nodes(func_node):
         if isinstance(sub, ast.Call):
             func_name = _unparse_safe(sub.func) or ""
-            if func_name in ("pytest.skip", "pytest.xfail", "pytest.importorskip"):
+            if func_name in allowed_calls:
                 call_src = _unparse_safe(sub) or func_name
                 markers.append(call_src)
     return markers
@@ -486,8 +529,15 @@ def _extract_assertions_from_test(
     func_node: ast.FunctionDef | ast.AsyncFunctionDef,
 ) -> list[AssertionInfo]:
     assertions: list[AssertionInfo] = []
+    body_nodes = _iter_func_body_nodes(func_node)
 
-    for sub in ast.walk(func_node):
+    context_call_ids: set[int] = set()
+    for sub in body_nodes:
+        if isinstance(sub, (ast.With, ast.AsyncWith)):
+            for item in sub.items:
+                context_call_ids.add(id(item.context_expr))
+
+    for sub in body_nodes:
         if isinstance(sub, ast.Assert):
             src = _unparse_safe(sub) or "assert"
             assertions.append(
@@ -513,7 +563,7 @@ def _extract_assertions_from_test(
                             has_match=_has_nonempty_match_kwarg(item.context_expr),
                         )
                     )
-        elif isinstance(sub, ast.Call):
+        elif isinstance(sub, ast.Call) and id(sub) not in context_call_ids:
             # Trường hợp gọi trực tiếp pytest.raises(ValueError, func, ...) không qua with
             exc_type = _is_pytest_raises_call(sub)
             if exc_type is not None and len(sub.args) >= 2:
@@ -552,12 +602,19 @@ def analyze_test_code(
     fixtures: list[HelperOrFixtureInfo] = []
     helpers: list[HelperOrFixtureInfo] = []
     module_level_skips: list[str] = []
+    imported_skip_calls: set[str] = set()
 
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             imp_str = _unparse_safe(node)
             if imp_str and imp_str not in imports:
                 imports.append(imp_str)
+            if isinstance(node, ast.ImportFrom) and node.module in ("pytest", "unittest"):
+                for alias in node.names:
+                    if (node.module == "pytest" and alias.name in ("skip", "xfail", "importorskip")) or (
+                        node.module == "unittest" and alias.name == "skip"
+                    ):
+                        imported_skip_calls.add(alias.asname or alias.name)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             is_fixture = any(_is_fixture_decorator(d) for d in node.decorator_list)
             src_code = _unparse_safe(node) or ""
@@ -573,7 +630,7 @@ def analyze_test_code(
                     )
                 )
             elif node.name.startswith("test_"):
-                skip_markers = _detect_skip_markers(node)
+                skip_markers = _detect_skip_markers(node, imported_skip_calls)
                 decorators = [d for d in (_unparse_safe(dec) for dec in node.decorator_list) if d]
                 test_functions.append(
                     TestFunctionInfo(
@@ -602,10 +659,18 @@ def analyze_test_code(
                 )
         elif isinstance(node, ast.ClassDef):
             if node.name.startswith("Test"):
+                cls_skip_markers: list[str] = _extract_skip_decorators(node.decorator_list)
+                for item in node.body:
+                    if isinstance(item, (ast.Assign, ast.AnnAssign)):
+                        assign_src = _unparse_safe(item) or ""
+                        if "pytestmark" in assign_src and any(k in assign_src for k in ("skip", "xfail")):
+                            cls_skip_markers.append(f"{node.name}.{assign_src}")
+
                 # Hỗ trợ các method test_* bên trong class Test*
                 for item in node.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
-                        skip_markers = _detect_skip_markers(item)
+                        fn_skips = _detect_skip_markers(item, imported_skip_calls)
+                        skip_markers = list(dict.fromkeys([*cls_skip_markers, *fn_skips]))
                         decorators = [
                             d for d in (_unparse_safe(dec) for dec in item.decorator_list) if d
                         ]
@@ -635,7 +700,7 @@ def analyze_test_code(
                         source_code=_unparse_safe(node) or "",
                     )
                 )
-        elif isinstance(node, ast.Assign):
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             # Phát hiện pytestmark = pytest.mark.skip / xfail ở cấp module
             assign_src = _unparse_safe(node) or ""
             if "pytestmark" in assign_src and any(
@@ -644,7 +709,7 @@ def analyze_test_code(
                 module_level_skips.append(assign_src)
         elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
             call_name = _unparse_safe(node.value.func) or ""
-            if call_name in ("pytest.skip", "pytest.xfail", "pytest.importorskip"):
+            if call_name in (_BASE_SKIP_CALL_NAMES | imported_skip_calls):
                 module_level_skips.append(_unparse_safe(node.value) or call_name)
 
     return TestFileAnalysis(
@@ -660,5 +725,5 @@ def analyze_test_code(
 def analyze_test_file(file_path: Path | str) -> TestFileAnalysis:
     """Đọc và phân tích AST của một file test trên đĩa."""
     path = Path(file_path)
-    source = path.read_text(encoding="utf-8")
+    source = path.read_text(encoding="utf-8-sig")
     return analyze_test_code(source, file_path=path)

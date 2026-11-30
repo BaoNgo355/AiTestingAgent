@@ -1,5 +1,7 @@
 # Environment & secrets
 .env
+.env.*
+!.env.example
 
 # aitest runtime artifacts
 .aitest_backup/
@@ -17,6 +19,7 @@ build/
 .coverage
 coverage.json
 .mutmut-cache
+mutants/
 htmlcov/
 .venv/
 venv/

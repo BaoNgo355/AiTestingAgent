@@ -304,6 +304,17 @@ def _set_nested_key(target: dict[str, Any], keys: list[str], value: Any) -> None
     curr[keys[-1]] = value
 
 
+_NULLABLE_ENV_PATHS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("model",),
+        ("eval", "judge_model"),
+        ("llm", "api_key"),
+        ("llm", "project"),
+        ("llm", "location"),
+    }
+)
+
+
 def _extract_env_overrides(env_map: dict[str, str]) -> dict[str, Any]:
     """Trích xuất cấu hình từ `AITEST_*` (dùng `__` cho nested key) và biến chuẩn của Google Antigravity SDK."""
     overrides: dict[str, Any] = {}
@@ -323,7 +334,10 @@ def _extract_env_overrides(env_map: dict[str, str]) -> dict[str, Any]:
         if low in ("true", "false"):
             val = low == "true"
         elif low in ("null", "none", ""):
-            val = ""
+            if tuple(parts) in _NULLABLE_ENV_PATHS:
+                val = ""
+            else:
+                continue
         _set_nested_key(overrides, parts, val)
 
     llm_ov = overrides.get("llm") if isinstance(overrides.get("llm"), dict) else {}

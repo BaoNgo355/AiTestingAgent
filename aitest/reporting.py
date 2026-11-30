@@ -1,4 +1,4 @@
-"""Bộ kết xuất báo cáo đa định dạng (Markdown, Standalone HTML + SVG, CSV) và ngữ cảnh mã nguồn (SRS v3.1.0)."""
+"""Bộ kết xuất báo cáo đa định dạng (Markdown, Standalone HTML + SVG, CSV) và ngữ cảnh mã nguồn (SRS v4.0.0)."""
 
 from __future__ import annotations
 
@@ -40,9 +40,12 @@ def load_source_lines(
 ) -> list[str]:
     """Đọc an toàn từng dòng mã nguồn mục tiêu để gắn ngữ cảnh vào báo cáo; trả về [] nếu không tìm thấy file."""
     raw_path = Path(target_file)
-    candidates: list[Path] = [raw_path]
-    if project_root is not None:
+    candidates: list[Path] = []
+    if project_root is not None and not raw_path.is_absolute():
         candidates.append(project_root / raw_path)
+    candidates.append(raw_path)
+    if project_root is not None and raw_path.is_absolute():
+        candidates.append(project_root / raw_path.name)
     candidates.append(Path.cwd() / raw_path)
 
     for cand in candidates:
@@ -118,7 +121,7 @@ def _fmt_score(val: float | None) -> str:
     return f"{val:.2f}" if val is not None else "null"
 
 
-def _format_agent_history_row(item: Any) -> dict[str, str]:
+def _format_agent_history_row(item: Any) -> dict[str, Any]:
     """Chuẩn hóa dữ liệu một bước AgentIterationLog để hiển thị đồng nhất trên Rich/Markdown/HTML."""
     before = getattr(item, "metrics_before", None) or {}
     after = getattr(item, "metrics_after", None) or {}
@@ -171,6 +174,16 @@ def _rubric_note(report: EvalReport, key: str) -> str:
     return "-"
 
 
+def _md_cell(text: str) -> str:
+    """Làm sạch chuỗi hiển thị trong ô bảng Markdown (thoát dấu `|` và gộp xuống dòng)."""
+    return " ".join(str(text).splitlines()).replace("|", "\\|").strip()
+
+
+def _md_code_cell(text: str) -> str:
+    """Làm sạch chuỗi code inline trong ô bảng Markdown."""
+    return _md_cell(text).replace("`", "'")
+
+
 def render_eval_markdown(
     report: EvalReport,
     *,
@@ -206,7 +219,7 @@ def render_eval_markdown(
         f"| **Thực thi Test** | `{pass_rate_str}` ({report.execution.tests_passed} passed, {report.execution.tests_failed} failed, {report.execution.tests_skipped} skipped) | `test_count={report.objective_metrics.test_count}`, `duration={report.execution.duration_ms} ms` |",
         f"| **Line Coverage** | `{_fmt_pct(report.objective_metrics.line_coverage_pct)}` | Dòng chưa phủ: `{compress_line_ranges(report.objective_metrics.missing_lines)}` |",
         f"| **Mutation Score** | `{_fmt_pct(report.objective_metrics.mutation_score_pct)}` | Status: `{report.objective_metrics.mutation_status}` (Killed: {report.objective_metrics.mutation_killed or 0}, Survived: {report.objective_metrics.mutation_survived or 0}, Excluded: {report.objective_metrics.mutation_excluded or 0}) |",
-        f"| **Khả năng so sánh (`report_comparable`)** | `{report.report_comparable}` | {report.non_comparable_reason or 'Đủ mọi chỉ số khách quan'} |",
+        f"| **Khả năng so sánh (`report_comparable`)** | `{report.report_comparable}` | {_md_cell(report.non_comparable_reason or 'Đủ mọi chỉ số khách quan')} |",
         "",
         "## 2. Chi tiết 8 Tiêu chí Rubric",
         "",
@@ -220,7 +233,7 @@ def render_eval_markdown(
         score_s = _fmt_score(report.scores.get(key))
         w_orig = f"{report.weights.get(key, 0.0) * 100:.0f}%"
         w_eff = f"{report.weights_effective.get(key, 0.0) * 100:.1f}%"
-        note = _rubric_note(report, key)
+        note = _md_cell(_rubric_note(report, key))
         lines.append(f"| **{label}** (`{key}`) | {score_s} | {w_orig} | {w_eff} | {src_lbl} | {note} |")
 
     lines.extend(["", "## 3. Lỗ hổng Kiểm thử & Ngữ cảnh Mã nguồn", ""])
@@ -234,8 +247,9 @@ def render_eval_markdown(
             ]
         )
         for row in mutant_rows:
-            code_esc = row["code"].replace("|", "\\|").replace("`", "'") or "(Không đọc được dòng nguồn)"
-            lines.append(f"| {row['line']} | `{row['mutation']}` | `{code_esc}` |")
+            mut_esc = _md_code_cell(row["mutation"])
+            code_esc = _md_code_cell(row["code"]) or "(Không đọc được dòng nguồn)"
+            lines.append(f"| {row['line']} | `{mut_esc}` | `{code_esc}` |")
         lines.append("")
     else:
         lines.append("- **Survived Mutants:** Không có mutant sống sót.\n")
@@ -250,23 +264,24 @@ def render_eval_markdown(
             ]
         )
         for row in missing_rows:
-            code_esc = row["code"].replace("|", "\\|").replace("`", "'") or "(Không đọc được dòng nguồn)"
+            code_esc = _md_code_cell(row["code"]) or "(Không đọc được dòng nguồn)"
             lines.append(f"| {row['line']} | `{code_esc}` |")
         lines.append("")
 
+    summary_quote = "\n".join(f"> {ln}" for ln in report.llm_assessment.summary.splitlines()) or "> (Không có nhận xét)"
     lines.extend(
         [
             "## 4. Nhận xét & Gợi ý từ LLM Judge",
             "",
-            f"> {report.llm_assessment.summary}",
+            summary_quote,
             "",
         ]
     )
     if report.llm_assessment.issues:
         for idx, issue in enumerate(report.llm_assessment.issues, start=1):
             lines.append(f"{idx}. **{issue.title}**")
-            lines.append(f"   - *Mô tả:* {issue.description}")
-            lines.append(f"   - *Gợi ý:* {issue.suggestion}")
+            lines.append(f"   - *Mô tả:* {' '.join(issue.description.splitlines())}")
+            lines.append(f"   - *Gợi ý:* {' '.join(issue.suggestion.splitlines())}")
     else:
         lines.append("- Không ghi nhận vấn đề bổ sung từ LLM Judge.")
 
@@ -287,7 +302,7 @@ def render_eval_markdown(
         for item in getattr(agent_result, "history", []):
             row = _format_agent_history_row(item)
             acc = "Yes" if row["accepted"] else "No"
-            reason_esc = row["reason"].replace("|", "\\|")
+            reason_esc = _md_cell(row["reason"])
             lines.append(
                 f"| {row['iteration']} | `{row['action']}` | {acc} | {row['tests']} | "
                 f"{row['coverage']} | {row['mutation']} | {row['score']} | "
@@ -603,7 +618,7 @@ def render_eval_html(
     if not report.report_comparable:
         non_comp_banner = (
             '<div class="alert-warn">'
-            f'<strong>Lưu ý so sánh (`report_comparable = false`):</strong> '
+            f'<strong>Lưu ý so sánh (<code>report_comparable = false</code>):</strong> '
             f'{html.escape(report.non_comparable_reason or "Thiếu chỉ số khách quan")}'
             "</div>"
         )
@@ -814,8 +829,8 @@ def render_experiment_html(summary_data: dict[str, Any]) -> str:
         ("Mutants Killed", _m(b_a, "mutation_killed"), _m(b_b, "mutation_killed")),
         ("Mutants Survived", _m(b_a, "mutation_survived"), _m(b_b, "mutation_survived")),
         ("Số hàm test (test_count)", _m(b_a, "test_count"), _m(b_b, "test_count")),
-        ("Tỷ lệ all_tests_passed", f"{b_a.get('all_tests_passed_rate_pct', 0.0):.2f}%", f"{b_b.get('all_tests_passed_rate_pct', 0.0):.2f}%"),
-        ("Tỷ lệ report_comparable", f"{b_a.get('report_comparable_rate_pct', 0.0):.2f}%", f"{b_b.get('report_comparable_rate_pct', 0.0):.2f}%"),
+        ("Tỷ lệ all_tests_passed", f"{float(b_a.get('all_tests_passed_rate_pct') or 0.0):.2f}%", f"{float(b_b.get('all_tests_passed_rate_pct') or 0.0):.2f}%"),
+        ("Tỷ lệ report_comparable", f"{float(b_a.get('report_comparable_rate_pct') or 0.0):.2f}%", f"{float(b_b.get('report_comparable_rate_pct') or 0.0):.2f}%"),
         ("Weighted Score", _m(b_a, "weighted_score"), _m(b_b, "weighted_score")),
         ("Quality Guard Rejections", str((b_a.get("quality_guard_rejections") or {}).get("total", 0)), str((b_b.get("quality_guard_rejections") or {}).get("total", 0))),
         ("Số lần gọi LLM", _m(b_a, "llm_calls"), _m(b_b, "llm_calls")),
@@ -875,8 +890,8 @@ def render_experiment_html(summary_data: dict[str, Any]) -> str:
       <span class="chip">Model: <code>{html.escape(str(meta.get('model', '')))}</code></span>
       <span class="chip">Judge: <code>{html.escape(str(meta.get('judge_model') or meta.get('model', '')))}</code></span>
       <span class="chip">Endpoint: <code>{'Vertex AI' if meta.get('vertex') else 'Gemini API'}</code></span>
-      <span class="chip">Runs/file: <strong>{meta.get('runs_per_file', '')}</strong></span>
-      <span class="chip">Threshold: <strong>{meta.get('threshold_pass', '')}</strong></span>
+      <span class="chip">Runs/file: <strong>{html.escape(str(meta.get('runs_per_file', '')))}</strong></span>
+      <span class="chip">Threshold: <strong>{html.escape(str(meta.get('threshold_pass', '')))}</strong></span>
     </div>
   </header>
 
@@ -884,7 +899,7 @@ def render_experiment_html(summary_data: dict[str, Any]) -> str:
     <div class="kpi"><div class="kpi-label">Mutation Score (Baseline A)</div><div class="kpi-val" style="color:#d97706;">{html.escape(_m(b_a, 'mutation_score_pct'))}</div></div>
     <div class="kpi"><div class="kpi-label">Mutation Score (Agent B)</div><div class="kpi-val" style="color:#16a34a;">{html.escape(_m(b_b, 'mutation_score_pct'))}</div></div>
     <div class="kpi"><div class="kpi-label">Weighted Score (A vs B)</div><div class="kpi-val">{html.escape(_m(b_a, 'weighted_score'))} → {html.escape(_m(b_b, 'weighted_score'))}</div></div>
-    <div class="kpi"><div class="kpi-label">Win / Tie / Loss (theo File)</div><div class="kpi-val">{wtl.get('win', 0)} / {wtl.get('tie', 0)} / {wtl.get('loss', 0)}</div></div>
+    <div class="kpi"><div class="kpi-label">Win / Tie / Loss (theo File)</div><div class="kpi-val">{html.escape(str(wtl.get('win', 0)))} / {html.escape(str(wtl.get('tie', 0)))} / {html.escape(str(wtl.get('loss', 0)))}</div></div>
   </section>
 
   {f'<section class="card"><h2 style="margin:0 0 10px;font-size:17px;">Biểu đồ Mutation Score (%) theo từng File</h2><div class="legend"><span><span class="dot" style="background:#f59e0b;"></span>Baseline A</span><span><span class="dot" style="background:#16a34a;"></span>Agent B</span></div>{chart_svg}</section>' if chart_svg else ''}
@@ -901,6 +916,19 @@ def render_experiment_html(summary_data: dict[str, Any]) -> str:
 """
 
 
+def _csv_safe(val: Any) -> Any:
+    """Chống CSV formula injection khi mở bằng Excel."""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@"):
+        if val[0] == "-":
+            try:
+                float(val)
+                return val
+            except ValueError:
+                pass
+        return "'" + val
+    return val
+
+
 def render_experiment_csv(summary_data: dict[str, Any]) -> str:
     """Kết xuất số liệu thực nghiệm Baseline A vs Agent B thành chuỗi CSV chuẩn cho Excel."""
     buf = io.StringIO()
@@ -911,11 +939,17 @@ def render_experiment_csv(summary_data: dict[str, Any]) -> str:
     delta = summary_data.get("delta_analysis", {}) or {}
     per_file = delta.get("per_file", [])
 
-    def _m_sd(summary: dict[str, Any], key: str) -> tuple[Any, Any, str]:
+    def _m_sd(summary: dict[str, Any], key: str) -> tuple[Any, Any, Any]:
         val = summary.get(key)
         if isinstance(val, dict):
-            return val.get("mean", ""), val.get("sd", ""), str(val.get("formatted", ""))
-        return val if val is not None else "", "", str(val if val is not None else "")
+            mean_v = val.get("mean")
+            sd_v = val.get("sd")
+            return (
+                "" if mean_v is None else mean_v,
+                "" if sd_v is None else sd_v,
+                _csv_safe(str(val.get("formatted", ""))),
+            )
+        return val if val is not None else "", "", _csv_safe(str(val if val is not None else ""))
 
     writer.writerow(["Section", "Metric", "Baseline_A_Mean", "Baseline_A_SD", "Baseline_A_Formatted", "Agent_B_Mean", "Agent_B_SD", "Agent_B_Formatted"])
     for label, key in [
@@ -933,8 +967,12 @@ def render_experiment_csv(summary_data: dict[str, Any]) -> str:
         bm, bsd, bf = _m_sd(b_b, key)
         writer.writerow(["Summary", label, am, asd, af, bm, bsd, bf])
 
-    writer.writerow(["Summary", "All Tests Passed Rate (%)", b_a.get("all_tests_passed_rate_pct", ""), "", f"{b_a.get('all_tests_passed_rate_pct', 0.0):.2f}%", b_b.get("all_tests_passed_rate_pct", ""), "", f"{b_b.get('all_tests_passed_rate_pct', 0.0):.2f}%"])
-    writer.writerow(["Summary", "Report Comparable Rate (%)", b_a.get("report_comparable_rate_pct", ""), "", f"{b_a.get('report_comparable_rate_pct', 0.0):.2f}%", b_b.get("report_comparable_rate_pct", ""), "", f"{b_b.get('report_comparable_rate_pct', 0.0):.2f}%"])
+    rate_pass_a = float(b_a.get("all_tests_passed_rate_pct") or 0.0)
+    rate_pass_b = float(b_b.get("all_tests_passed_rate_pct") or 0.0)
+    rate_comp_a = float(b_a.get("report_comparable_rate_pct") or 0.0)
+    rate_comp_b = float(b_b.get("report_comparable_rate_pct") or 0.0)
+    writer.writerow(["Summary", "All Tests Passed Rate (%)", b_a.get("all_tests_passed_rate_pct", ""), "", f"{rate_pass_a:.2f}%", b_b.get("all_tests_passed_rate_pct", ""), "", f"{rate_pass_b:.2f}%"])
+    writer.writerow(["Summary", "Report Comparable Rate (%)", b_a.get("report_comparable_rate_pct", ""), "", f"{rate_comp_a:.2f}%", b_b.get("report_comparable_rate_pct", ""), "", f"{rate_comp_b:.2f}%"])
 
     if per_file:
         writer.writerow([])
@@ -943,11 +981,11 @@ def render_experiment_csv(summary_data: dict[str, Any]) -> str:
             writer.writerow(
                 [
                     "PerFileDelta",
-                    row.get("target_file", ""),
+                    _csv_safe(row.get("target_file", "")),
                     row.get("baseline_a_mean_mut_pct", ""),
                     row.get("agent_b_mean_mut_pct", ""),
                     row.get("delta_mut_pct", ""),
-                    row.get("outcome", ""),
+                    _csv_safe(row.get("outcome", "")),
                 ]
             )
 

@@ -1,4 +1,4 @@
-"""Giao diện dòng lệnh (CLI) đầy đủ 6 lệnh cho aitest sử dụng Typer và Rich (SRS v3.0.0 §6.2, §7 FR-01..FR-08, §9.1)."""
+"""Giao diện dòng lệnh (CLI) đầy đủ 6 lệnh cho aitest sử dụng Typer và Rich (SRS v4.0.0 §6.2, §7 FR-01..FR-08, §9.1)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import typer
+import yaml
 from rich.console import Console
 from rich.panel import Panel
 
@@ -19,7 +20,6 @@ from aitest.evaluator import evaluate_test_suite
 from aitest.fixer import fix_test_file
 from aitest.generator import SafeAppendError, generate_tests
 from aitest.llm.client import (
-    AntigravityClient,
     AntigravityError,
     validate_sdk_credentials,
 )
@@ -135,8 +135,15 @@ def init_cmd(
         if importlib.util.find_spec(mod) is None:
             missing_pkgs.append(pkg)
 
-    cfg = load_config()
-    sdk_installed = importlib.util.find_spec("google.antigravity") is not None
+    try:
+        cfg = load_config()
+    except (ValueError, yaml.YAMLError, OSError) as exc:
+        _fail_with_error(f"Không thể đọc cấu hình aitest.yaml: {exc}", code=1)
+
+    try:
+        sdk_installed = importlib.util.find_spec("google.antigravity") is not None
+    except ModuleNotFoundError:
+        sdk_installed = False
     antigravity_status = ""
     if not sdk_installed:
         antigravity_status = (
@@ -229,6 +236,7 @@ def gen_cmd(
         _fail_with_error("Giá trị --mode chỉ nhận 'append' hoặc 'overwrite'.")
     lit_mode: Literal["append", "overwrite"] = "overwrite" if norm_mode == "overwrite" else "append"
 
+    reporter: RichProgressReporter | None = None
     try:
         overrides = _build_cli_overrides(model=model)
         cfg = load_config(cli_overrides=overrides)
@@ -242,27 +250,31 @@ def gen_cmd(
             reporter=reporter,
         )
         print_gen_result(console, res, target_file=file)
-    except (ValueError, FileNotFoundError, SyntaxError, SafeAppendError, AntigravityError) as exc:
+    except (ValueError, FileNotFoundError, SyntaxError, SafeAppendError, AntigravityError, yaml.YAMLError, OSError) as exc:
         _fail_with_error(str(exc), code=1)
+    finally:
+        if reporter is not None:
+            reporter.close_active_bars()
 
 
 @app.command("run")
 def run_cmd(
     file: str = typer.Argument(..., help="Đường dẫn tới file Python (.py) mục tiêu."),
-    cov: bool = typer.Option(
-        True,
+    cov: Optional[bool] = typer.Option(
+        None,
         "--cov/--no-cov",
-        help="Bật/tắt đo line coverage của riêng file nguồn mục tiêu.",
+        help="Bật/tắt đo line coverage của riêng file nguồn mục tiêu (mặc định theo aitest.yaml).",
     ),
-    mutation: bool = typer.Option(
-        True,
+    mutation: Optional[bool] = typer.Option(
+        None,
         "--mutation/--no-mutation",
-        help="Bật/tắt Mutation Testing (chỉ chạy khi bộ test pass 100%).",
+        help="Bật/tắt Mutation Testing (chỉ chạy khi bộ test pass 100%, mặc định theo aitest.yaml).",
     ),
     timeout: Optional[int] = typer.Option(
         None,
         "--timeout",
         "-t",
+        min=1,
         help="Timeout thực thi pytest (giây, mặc định 120s).",
     ),
     test_file: Optional[Path] = typer.Option(
@@ -283,6 +295,7 @@ def run_cmd(
     ),
 ) -> None:
     """Chạy unit test, thu thập line coverage và mutation score khách quan (FR-03)."""
+    reporter: RichProgressReporter | None = None
     try:
         cfg = load_config()
         if not quiet:
@@ -300,8 +313,11 @@ def run_cmd(
         print_run_result(console, res)
         if not res.all_tests_passed:
             raise typer.Exit(code=1)
-    except (ValueError, FileNotFoundError, SyntaxError) as exc:
+    except (ValueError, FileNotFoundError, SyntaxError, yaml.YAMLError, OSError) as exc:
         _fail_with_error(str(exc), code=1)
+    finally:
+        if reporter is not None:
+            reporter.close_active_bars()
 
 
 @app.command("fix")
@@ -310,6 +326,7 @@ def fix_cmd(
     max_iters: Optional[int] = typer.Option(
         None,
         "--max-iters",
+        min=1,
         help="Số vòng lặp sửa lỗi tối đa (mặc định từ aitest.yaml = 3).",
     ),
     dry_run: bool = typer.Option(
@@ -340,6 +357,7 @@ def fix_cmd(
     ),
 ) -> None:
     """Sửa lỗi file test tự động có kiểm soát với Quality Guard và AST Assertion Diff (FR-04)."""
+    reporter: RichProgressReporter | None = None
     try:
         overrides = _build_cli_overrides(model=model)
         cfg = load_config(cli_overrides=overrides)
@@ -357,8 +375,11 @@ def fix_cmd(
         print_fix_result(console, res)
         if not res.fixed and not res.dry_run:
             raise typer.Exit(code=1)
-    except (ValueError, FileNotFoundError, SyntaxError, AntigravityError) as exc:
+    except (ValueError, FileNotFoundError, SyntaxError, AntigravityError, yaml.YAMLError, OSError) as exc:
         _fail_with_error(str(exc), code=1)
+    finally:
+        if reporter is not None:
+            reporter.close_active_bars()
 
 
 @app.command("eval")
@@ -409,6 +430,7 @@ def eval_cmd(
     ),
 ) -> None:
     """Đánh giá chất lượng unit test theo mô hình 2 tầng và xuất báo cáo chuẩn (json/md/html) (FR-05)."""
+    reporter: RichProgressReporter | None = None
     try:
         if format is not None:
             normalize_output_format(format)
@@ -432,8 +454,11 @@ def eval_cmd(
             ui_console=err_console,
             quiet=quiet,
         )
-    except (ValueError, FileNotFoundError, SyntaxError, AntigravityError) as exc:
+    except (ValueError, FileNotFoundError, SyntaxError, AntigravityError, yaml.YAMLError, OSError) as exc:
         _fail_with_error(str(exc), code=1)
+    finally:
+        if reporter is not None:
+            reporter.close_active_bars()
 
 
 @app.command("agent")
@@ -442,26 +467,32 @@ def agent_cmd(
     max_iters: Optional[int] = typer.Option(
         None,
         "--max-iters",
+        min=1,
         help="Số vòng lặp Agent tối đa (mặc định 3).",
     ),
     threshold: Optional[float] = typer.Option(
         None,
         "--threshold",
+        min=0.0,
+        max=10.0,
         help="Ngưỡng điểm weighted_score để đạt yêu cầu (mặc định 8.0).",
     ),
     max_llm_calls: Optional[int] = typer.Option(
         None,
         "--max-llm-calls",
+        min=1,
         help="Ngân sách tổng số lần gọi LLM tối đa (mặc định 12).",
     ),
     max_total_tokens: Optional[int] = typer.Option(
         None,
         "--max-total-tokens",
+        min=1,
         help="Ngân sách tổng số token tối đa (mặc định 400000).",
     ),
     max_runtime_sec: Optional[int] = typer.Option(
         None,
         "--max-runtime-sec",
+        min=1,
         help="Ngân sách tổng thời gian chạy tối đa tính bằng giây (mặc định 900).",
     ),
     baseline: bool = typer.Option(
@@ -509,6 +540,7 @@ def agent_cmd(
     ),
 ) -> None:
     """Thực thi vòng lặp Agent tự động: gen -> run -> fix -> mutation -> eval -> improve (FR-06)."""
+    reporter: RichProgressReporter | None = None
     try:
         if format is not None:
             normalize_output_format(format)
@@ -538,8 +570,11 @@ def agent_cmd(
             ui_console=err_console,
             quiet=quiet,
         )
-    except (ValueError, FileNotFoundError, SyntaxError, SafeAppendError, AntigravityError) as exc:
+    except (ValueError, FileNotFoundError, SyntaxError, SafeAppendError, AntigravityError, yaml.YAMLError, OSError) as exc:
         _fail_with_error(str(exc), code=1)
+    finally:
+        if reporter is not None:
+            reporter.close_active_bars()
 
 
 if __name__ == "__main__":

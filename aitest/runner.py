@@ -1,4 +1,4 @@
-"""Thực thi pytest + pytest-cov, trích xuất coverage riêng của file nguồn mục tiêu và phân loại lỗi 7 nhóm (SRS v2.3.0 §7 FR-03, FR-04, AC-05, AC-06, AC-15, AC-20)."""
+"""Thực thi pytest + pytest-cov, trích xuất coverage riêng của file nguồn mục tiêu và phân loại lỗi 7 nhóm (SRS v4.0.0 §7 FR-03, FR-04, AC-05, AC-06, AC-15, AC-20)."""
 
 from __future__ import annotations
 
@@ -12,13 +12,18 @@ import tempfile
 import time
 from pathlib import Path
 
-from aitest.analyzer import analyze_test_file, extract_explicit_raise_lines
+from aitest.analyzer import (
+    analyze_test_file,
+    extract_explicit_raise_lines,
+    infer_module_import_path,
+)
 from aitest.config import AitestConfig
 from aitest.mutation import run_mutation_testing
 from aitest.progress import NullProgressReporter, ProgressReporter
 from aitest.schemas import ErrorCategory, MutationResult, RunResult
 from aitest.utils import (
     discover_project_root,
+    kill_process_tree as _kill_process_tree,
     resolve_test_file_path,
     validate_single_python_file,
 )
@@ -26,22 +31,13 @@ from aitest.utils import (
 _SUMMARY_COUNT_RE = re.compile(
     r"\b(\d+)[ \t]+(passed|failed|skipped|error|errors|xfailed|xpassed)\b"
 )
-
-
-def _kill_process_tree(pid: int) -> None:
-    """Hủy toàn bộ cây tiến trình con khi pytest vượt quá timeout (AC-15)."""
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    else:
-        try:
-            os.kill(pid, 9)
-        except OSError:
-            pass
+_SUMMARY_TIME_LINE_RE = re.compile(r"\bin\s+\d+(?:\.\d+)?s\b")
+_PURE_SUMMARY_LINE_RE = re.compile(
+    r"^=*\s*\d+\s+(?:passed|failed|skipped|error|errors|xfailed|xpassed)"
+    r"(?:\s*,\s*\d+\s+(?:passed|failed|skipped|error|errors|xfailed|xpassed|warnings?))*"
+    r"(?:\s+in\s+\d+(?:\.\d+)?s)?\s*=*$",
+    re.IGNORECASE,
+)
 
 
 def parse_pytest_summary(output: str, exit_code: int) -> tuple[int, int, int, int]:
@@ -51,25 +47,31 @@ def parse_pytest_summary(output: str, exit_code: int) -> tuple[int, int, int, in
     skipped = 0
     errors = 0
 
-    # Ưu tiên quét từ các dòng cuối cùng của pytest summary
+    # Ưu tiên quét từ các dòng cuối cùng có định dạng summary chuẩn của pytest
     lines = [line.strip() for line in output.splitlines() if line.strip()]
-    summary_Matches: list[tuple[str, str]] = []
+    summary_matches: list[tuple[str, str]] = []
     for line in reversed(lines[-15:]):
-        found = _SUMMARY_COUNT_RE.findall(line)
-        if found:
-            summary_Matches = found
-            break
+        if _SUMMARY_TIME_LINE_RE.search(line):
+            found = _SUMMARY_COUNT_RE.findall(line)
+            if found:
+                summary_matches = found
+                break
 
-    if not summary_Matches:
-        summary_Matches = _SUMMARY_COUNT_RE.findall(output)
+    if not summary_matches:
+        for line in reversed(lines[-3:]):
+            if _PURE_SUMMARY_LINE_RE.match(line):
+                found = _SUMMARY_COUNT_RE.findall(line)
+                if found:
+                    summary_matches = found
+                    break
 
-    for count_str, label in summary_Matches:
+    for count_str, label in summary_matches:
         cnt = int(count_str)
         low = label.lower()
         if low == "passed":
-            passed = cnt
+            passed += cnt
         elif low == "failed":
-            failed = cnt
+            failed += cnt
         elif low in ("skipped", "xfailed", "xpassed"):
             skipped += cnt
         elif low in ("error", "errors"):
@@ -94,6 +96,7 @@ def _extract_target_file_coverage_full(
     target_file: Path | str,
     *,
     include_branch: bool = False,
+    project_root: Path | None = None,
 ) -> tuple[float | None, float | None, list[int], list[int]]:
     """Đọc file JSON của pytest-cov và lọc đúng entry của file nguồn mục tiêu `<file.py>`.
 
@@ -112,22 +115,47 @@ def _extract_target_file_coverage_full(
     if not isinstance(files_map, dict):
         return None, None, [], []
 
-    target_norm = os.path.normcase(os.path.abspath(str(target_file)))
-    target_name = Path(target_file).name.lower()
+    target_abs = Path(target_file).resolve()
+    target_norm = os.path.normcase(str(target_abs))
+    target_parts = [p.lower() for p in target_abs.parts]
+    target_name = target_abs.name.lower()
 
     matched_entry: dict | None = None
     for recorded_path, entry in files_map.items():
-        rec_norm = os.path.normcase(os.path.abspath(recorded_path))
-        if rec_norm == target_norm:
+        rec_p = Path(recorded_path)
+        if project_root is not None and not rec_p.is_absolute():
+            rec_abs = (project_root / rec_p).resolve()
+        else:
+            rec_abs = Path(os.path.abspath(recorded_path))
+        if os.path.normcase(str(rec_abs)) == target_norm:
             matched_entry = entry
             break
 
-    # Fallback nếu đường dẫn tương đối trong coverage json được ghi từ một working dir khác
-    if matched_entry is None:
+    # Fallback: so khớp hậu tố đường dẫn dài nhất (>= 2 phần tử), tránh nhầm tên file giữa các package
+    if matched_entry is None and len(target_parts) >= 2:
+        best_len = 1
         for recorded_path, entry in files_map.items():
-            if Path(recorded_path).name.lower() == target_name and not Path(recorded_path).name.lower().startswith("test_"):
+            rec_parts = [p.lower() for p in Path(recorded_path).parts]
+            common_len = 0
+            for rp, tp in zip(reversed(rec_parts), reversed(target_parts)):
+                if rp == tp:
+                    common_len += 1
+                else:
+                    break
+            if common_len > best_len:
+                best_len = common_len
                 matched_entry = entry
-                break
+
+    # Fallback cuối cùng: chỉ dùng basename nếu duy nhất 1 file non-test trùng tên
+    if matched_entry is None:
+        basename_matches = [
+            entry
+            for recorded_path, entry in files_map.items()
+            if Path(recorded_path).name.lower() == target_name
+            and not Path(recorded_path).name.lower().startswith("test_")
+        ]
+        if len(basename_matches) == 1:
+            matched_entry = basename_matches[0]
 
     if not isinstance(matched_entry, dict):
         return None, None, [], []
@@ -174,6 +202,7 @@ def extract_target_file_coverage(
     target_file: Path | str,
     *,
     include_branch: bool = False,
+    project_root: Path | None = None,
 ) -> tuple[float | None, float | None, list[int]]:
     """Đọc file JSON của pytest-cov và lọc đúng entry của file nguồn mục tiêu `<file.py>` (FR-03, AC-05).
 
@@ -183,6 +212,7 @@ def extract_target_file_coverage(
         cov_json_path,
         target_file,
         include_branch=include_branch,
+        project_root=project_root,
     )
     return line_cov, branch_cov, missing_lines
 
@@ -196,7 +226,7 @@ def _is_explicit_raise_at_frame(
     if target_path.is_file():
         try:
             raise_lines = extract_explicit_raise_lines(
-                target_path.read_text(encoding="utf-8")
+                target_path.read_text(encoding="utf-8-sig")
             )
             if last_lineno in raise_lines:
                 return True
@@ -209,6 +239,89 @@ def _is_explicit_raise_at_frame(
     return bool(pattern.search(combined_output))
 
 
+_FAILURE_SECTION_SPLIT_RE = re.compile(r"(?m)^_{3,}\s+.*?\s+_{3,}$")
+_ANY_EXC_RE = re.compile(
+    r"(?:^|\n)(?:E\s+)?([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception))\s*:\s*(.*)"
+)
+
+
+def _classify_single_traceback_section(
+    section_text: str,
+    target_path: Path,
+    test_path: Path,
+) -> tuple[ErrorCategory, str | None] | None:
+    """Phân loại một khối failure traceback đơn lẻ."""
+    tb_frames = re.findall(r"([^\s:<>\"'|?*]+\.py):(\d+):", section_text)
+    has_assertion_error = bool(re.search(r"\bAssertionError\b", section_text))
+    has_failed_did_not_raise = "DID NOT RAISE" in section_text.upper()
+
+    if has_assertion_error or has_failed_did_not_raise:
+        return ErrorCategory.TEST_FAILURE, "AssertionError hoặc kiểm tra ngoại lệ thất bại trong hàm test"
+
+    if not tb_frames:
+        return None
+
+    last_frame_file = Path(tb_frames[-1][0]).name.lower()
+    last_lineno = int(tb_frames[-1][1])
+    target_name_low = target_path.name.lower()
+    test_name_low = test_path.name.lower()
+
+    # Nếu TypeError phát sinh ở frame cuối bên trong thân hàm nguồn (không phải do test truyền sai số lượng argument ở dòng gọi hàm)
+    type_err_match = re.search(r"\bTypeError\s*:\s*(.*)", section_text)
+    if type_err_match:
+        err_msg = type_err_match.group(1).strip()
+        is_call_signature_mismatch = any(
+            phrase in err_msg
+            for phrase in (
+                "positional argument",
+                "keyword argument",
+                "required argument",
+                "takes ",
+                "got an unexpected",
+            )
+        )
+        if last_frame_file == target_name_low and not is_call_signature_mismatch:
+            if _is_explicit_raise_at_frame(section_text, target_path, last_lineno):
+                return (
+                    ErrorCategory.TEST_FAILURE,
+                    f"Hàm test kích hoạt TypeError tường minh từ '{target_path.name}' dòng {last_lineno}: {err_msg}",
+                )
+            return (
+                ErrorCategory.SOURCE_ERROR,
+                f"TypeError nội tại trong file mã nguồn '{target_path.name}': {err_msg}",
+            )
+        if last_frame_file == test_name_low or is_call_signature_mismatch:
+            return (
+                ErrorCategory.TEST_FAILURE,
+                f"Hàm test gọi sai chữ ký hàm nguồn (TypeError: {err_msg})",
+            )
+
+    if last_frame_file == target_name_low:
+        exc_matches = [
+            m
+            for m in _ANY_EXC_RE.finditer(section_text)
+            if m.group(1) not in ("AssertionError", "SyntaxError", "IndentationError", "TabError")
+        ]
+        if exc_matches:
+            last_exc = exc_matches[-1]
+            exc_name = last_exc.group(1)
+            exc_msg = last_exc.group(2).strip()
+            if _is_explicit_raise_at_frame(section_text, target_path, last_lineno):
+                return (
+                    ErrorCategory.TEST_FAILURE,
+                    f"Hàm test kích hoạt ngoại lệ nghiệp vụ tường minh từ '{target_path.name}' dòng {last_lineno} ({exc_name}: {exc_msg})",
+                )
+            return (
+                ErrorCategory.SOURCE_ERROR,
+                f"Lỗi nội tại phát sinh từ file mã nguồn '{target_path.name}' ({exc_name}: {exc_msg})",
+            )
+
+    if last_frame_file == test_name_low:
+        return ErrorCategory.TEST_FAILURE, "Lỗi phát sinh tại frame của file test"
+
+    return None
+
+
 def classify_pytest_error(
     *,
     exit_code: int,
@@ -217,6 +330,7 @@ def classify_pytest_error(
     target_file: Path | str,
     test_file: Path | str,
     timed_out: bool = False,
+    tests_passed: int | None = None,
 ) -> tuple[ErrorCategory, str | None]:
     """Phân loại lỗi thực thi pytest thành 7 nhóm trước khi gọi LLM sửa test (FR-04, AC-06).
 
@@ -232,102 +346,73 @@ def classify_pytest_error(
         return ErrorCategory.TIMEOUT, "Quá thời gian thực thi bộ test (TimeoutExpired)"
 
     if exit_code == 0:
+        if tests_passed == 0:
+            return (
+                ErrorCategory.TEST_FAILURE,
+                "Không có hàm test nào chạy pass (toàn bộ bị skip/xfail)",
+            )
         return ErrorCategory.NONE, None
 
     combined = f"{stdout}\n{stderr}"
     test_path = Path(test_file)
     target_path = Path(target_file)
 
-    # 1. Kiểm tra trực tiếp cú pháp AST của file test
+    # 1. Kiểm tra trực tiếp cú pháp AST của file test và file nguồn
     if test_path.is_file():
         try:
-            ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
+            ast.parse(test_path.read_text(encoding="utf-8-sig"), filename=str(test_path))
         except (SyntaxError, IndentationError) as exc:
             return ErrorCategory.TEST_SYNTAX, f"Lỗi cú pháp trong file test '{test_path.name}': {exc}"
 
+    if target_path.is_file():
+        try:
+            ast.parse(target_path.read_text(encoding="utf-8-sig"), filename=str(target_path))
+        except (SyntaxError, IndentationError) as exc:
+            return ErrorCategory.SOURCE_ERROR, f"Lỗi cú pháp trong file nguồn '{target_path.name}': {exc}"
+
     # 2. Kiểm tra SyntaxError / IndentationError trong output pytest
     if re.search(r"\b(SyntaxError|IndentationError|TabError)\b", combined):
-        # Nếu lỗi cú pháp nằm ở file nguồn thì là SOURCE_ERROR, ngược lại ở file test là TEST_SYNTAX
         if target_path.name in combined and test_path.name not in combined:
             return ErrorCategory.SOURCE_ERROR, f"Lỗi cú pháp trong file nguồn '{target_path.name}'"
         return ErrorCategory.TEST_SYNTAX, "Phát hiện SyntaxError / IndentationError trong file test"
 
-    # 3. Kiểm tra ImportError / ModuleNotFoundError -> ENVIRONMENT_ERROR (AC-06)
+    # 3. Kiểm tra ImportError / ModuleNotFoundError -> phân biệt lỗi symbol trong module mục tiêu vs ENVIRONMENT_ERROR
     import_match = re.search(
         r"\b(ModuleNotFoundError|ImportError)\s*:\s*(.+)",
         combined,
     )
     if import_match:
-        return (
-            ErrorCategory.ENVIRONMENT_ERROR,
-            f"{import_match.group(1)}: {import_match.group(2).strip()}",
-        )
+        err_kind = import_match.group(1)
+        err_detail = import_match.group(2).strip()
+        if err_kind == "ImportError":
+            from_mod_m = re.search(r"cannot import name\s+['\"][^'\"]+['\"]\s+from\s+['\"]([^'\"]+)['\"]", err_detail)
+            if from_mod_m:
+                imported_mod = from_mod_m.group(1).strip()
+                target_stem = target_path.stem
+                target_mod = infer_module_import_path(target_path)
+                if (
+                    imported_mod == target_stem
+                    or imported_mod == target_mod
+                    or imported_mod.endswith(f".{target_stem}")
+                ):
+                    return ErrorCategory.TEST_FAILURE, f"ImportError từ module mục tiêu: {err_detail}"
+        return ErrorCategory.ENVIRONMENT_ERROR, f"{err_kind}: {err_detail}"
 
-    # 4. Phân tích traceback để phân biệt SOURCE_ERROR (bug nội tại mã nguồn) và TEST_FAILURE
-    # Tìm tất cả các vị trí file trong traceback dạng `path/to/file.py:123: in func_name`
-    tb_frames = re.findall(r"([^\s:<>\"'|?*]+\.py):(\d+):", combined)
-    has_assertion_error = bool(re.search(r"\bAssertionError\b", combined))
-    has_failed_did_not_raise = "DID NOT RAISE" in combined.upper()
+    # 4. Phân tích traceback theo từng section failure (nếu có nhiều failure)
+    sections = _FAILURE_SECTION_SPLIT_RE.split(combined)
+    failure_sections = [s for s in sections[1:] if s.strip()] if len(sections) > 1 else [combined]
 
-    if has_assertion_error or has_failed_did_not_raise:
-        return ErrorCategory.TEST_FAILURE, "AssertionError hoặc kiểm tra ngoại lệ thất bại trong hàm test"
+    classified_results: list[tuple[ErrorCategory, str | None]] = []
+    for sec in failure_sections:
+        res = _classify_single_traceback_section(sec, target_path, test_path)
+        if res is not None:
+            classified_results.append(res)
 
-    # Kiểm tra các lỗi runtime nội tại phát sinh tại frame cuối thuộc file nguồn mục tiêu
-    internal_exc_match = re.search(
-        r"\b(ZeroDivisionError|IndexError|KeyError|AttributeError|NameError|UnboundLocalError|RecursionError|RuntimeError|ArithmeticError|LookupError)\s*:\s*(.*)",
-        combined,
-    )
-    if tb_frames:
-        last_frame_file = Path(tb_frames[-1][0]).name.lower()
-        last_lineno = int(tb_frames[-1][1])
-        target_name_low = target_path.name.lower()
-        test_name_low = test_path.name.lower()
-
-        if last_frame_file == target_name_low and internal_exc_match:
-            exc_name = internal_exc_match.group(1)
-            exc_msg = internal_exc_match.group(2).strip()
-            if _is_explicit_raise_at_frame(combined, target_path, last_lineno):
-                return (
-                    ErrorCategory.TEST_FAILURE,
-                    f"Hàm test kích hoạt ngoại lệ nghiệp vụ tường minh từ '{target_path.name}' dòng {last_lineno} ({exc_name}: {exc_msg})",
-                )
-            return (
-                ErrorCategory.SOURCE_ERROR,
-                f"Lỗi nội tại phát sinh từ file mã nguồn '{target_path.name}' ({exc_name}: {exc_msg})",
-            )
-
-        # Nếu TypeError phát sinh ở frame cuối bên trong thân hàm nguồn (không phải do test truyền sai số lượng argument ở dòng gọi hàm)
-        type_err_match = re.search(r"\bTypeError\s*:\s*(.*)", combined)
-        if type_err_match:
-            err_msg = type_err_match.group(1).strip()
-            is_call_signature_mismatch = any(
-                phrase in err_msg
-                for phrase in (
-                    "positional argument",
-                    "keyword argument",
-                    "required argument",
-                    "takes ",
-                    "got an unexpected",
-                )
-            )
-            if last_frame_file == target_name_low and not is_call_signature_mismatch:
-                if _is_explicit_raise_at_frame(combined, target_path, last_lineno):
-                    return (
-                        ErrorCategory.TEST_FAILURE,
-                        f"Hàm test kích hoạt TypeError tường minh từ '{target_path.name}' dòng {last_lineno}: {err_msg}",
-                    )
-                return (
-                    ErrorCategory.SOURCE_ERROR,
-                    f"TypeError nội tại trong file mã nguồn '{target_path.name}': {err_msg}",
-                )
-            if last_frame_file == test_name_low or is_call_signature_mismatch:
-                return (
-                    ErrorCategory.TEST_FAILURE,
-                    f"Hàm test gọi sai chữ ký hàm nguồn (TypeError: {err_msg})",
-                )
-
-        if last_frame_file == test_name_low:
-            return ErrorCategory.TEST_FAILURE, "Lỗi phát sinh tại frame của file test"
+    if classified_results:
+        for cat, det in classified_results:
+            if cat in (ErrorCategory.SOURCE_ERROR, ErrorCategory.ENVIRONMENT_ERROR):
+                return cat, det
+        return classified_results[0]
 
     if exit_code in (2, 4):
         return ErrorCategory.COLLECTION_ERROR, f"Pytest không thể thu thập test (exit_code={exit_code})"
@@ -364,8 +449,9 @@ def run_tests(
             validated_target, config.paths.tests_dir, project_root=root_dir
         )
     )
-    if not resolved_test.is_absolute():
+    if not resolved_test.is_absolute() and not resolved_test.exists():
         resolved_test = root_dir / resolved_test
+    resolved_test = resolved_test.resolve()
 
     if not resolved_test.is_file():
         raise FileNotFoundError(
@@ -394,10 +480,7 @@ def run_tests(
         pythonpath_entries.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(pythonpath_entries))
 
-    tmp_cov_fd, tmp_cov_name = tempfile.mkstemp(prefix=".aitest_cov_", suffix=".json")
-    os.close(tmp_cov_fd)
-    tmp_cov_path = Path(tmp_cov_name)
-
+    tmp_cov_path: Path | None = None
     cmd: list[str] = [
         sys.executable,
         "-m",
@@ -409,6 +492,9 @@ def run_tests(
         "-q",
     ]
     if use_cov:
+        tmp_cov_fd, tmp_cov_name = tempfile.mkstemp(prefix=".aitest_cov_", suffix=".json")
+        os.close(tmp_cov_fd)
+        tmp_cov_path = Path(tmp_cov_name)
         cov_target_dir = str(validated_target.resolve().parent)
         cmd.extend(
             [
@@ -426,6 +512,15 @@ def run_tests(
     stdout_str = ""
     stderr_str = ""
     exit_code = -1
+    duration_ms = 0
+
+    line_cov: float | None = None
+    branch_cov: float | None = None
+    missing_lines: list[int] = []
+    executed_lines: list[int] = []
+    passed = failed = skipped = errors = 0
+    all_tests_passed = False
+    pass_rate: float | None = None
 
     proc: subprocess.Popen[str] | None = None
     step_label = (
@@ -433,65 +528,69 @@ def run_tests(
         if use_cov
         else f"Chạy pytest cho '{resolved_test.name}'"
     )
-    with rep.step(step_label):
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(root_dir),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            try:
-                stdout_str, stderr_str = proc.communicate(timeout=float(effective_timeout))
-                exit_code = proc.returncode
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _kill_process_tree(proc.pid)
-                try:
-                    out_rem, err_rem = proc.communicate(timeout=3.0)
-                    stdout_str = out_rem or ""
-                    stderr_str = err_rem or ""
-                except Exception:
-                    pass
-                exit_code = 124
-        finally:
-            duration_ms = max(0, int((time.perf_counter_ns() - start_ns) / 1_000_000))
-
-    passed, failed, skipped, errors = (
-        (0, 0, 0, 0)
-        if timed_out
-        else parse_pytest_summary(f"{stdout_str}\n{stderr_str}", exit_code)
-    )
-
-    total_executed = passed + failed
-    pass_rate: float | None = (
-        round(passed / total_executed, 4) if total_executed > 0 else None
-    )
-    all_tests_passed = (
-        not timed_out
-        and exit_code == 0
-        and passed > 0
-        and failed == 0
-        and errors == 0
-    )
-
-    line_cov: float | None = None
-    branch_cov: float | None = None
-    missing_lines: list[int] = []
-    executed_lines: list[int] = []
     try:
-        if use_cov and not timed_out:
+        with rep.step(step_label):
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(root_dir),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    start_new_session=(os.name != "nt"),
+                )
+                try:
+                    stdout_str, stderr_str = proc.communicate(timeout=float(effective_timeout))
+                    exit_code = proc.returncode
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    _kill_process_tree(proc.pid)
+                    try:
+                        out_rem, err_rem = proc.communicate(timeout=3.0)
+                        stdout_str = out_rem or ""
+                        stderr_str = err_rem or ""
+                    except Exception:
+                        pass
+                    exit_code = 124
+            except BaseException:
+                if proc is not None and proc.poll() is None:
+                    _kill_process_tree(proc.pid)
+                    try:
+                        proc.communicate(timeout=1.5)
+                    except Exception:
+                        pass
+                raise
+            finally:
+                duration_ms = max(0, int((time.perf_counter_ns() - start_ns) / 1_000_000))
+
+        passed, failed, skipped, errors = (
+            (0, 0, 0, 0)
+            if timed_out
+            else parse_pytest_summary(f"{stdout_str}\n{stderr_str}", exit_code)
+        )
+
+        total_executed = passed + failed
+        pass_rate = round(passed / total_executed, 4) if total_executed > 0 else None
+        all_tests_passed = (
+            not timed_out
+            and exit_code == 0
+            and passed > 0
+            and failed == 0
+            and errors == 0
+        )
+
+        if use_cov and not timed_out and tmp_cov_path is not None:
             line_cov, branch_cov, missing_lines, executed_lines = _extract_target_file_coverage_full(
                 tmp_cov_path,
                 validated_target,
                 include_branch=config.coverage.branch,
+                project_root=root_dir,
             )
     finally:
-        if tmp_cov_path.exists():
+        if tmp_cov_path is not None and tmp_cov_path.exists():
             try:
                 tmp_cov_path.unlink()
             except OSError:
@@ -507,6 +606,7 @@ def run_tests(
             target_file=validated_target,
             test_file=resolved_test,
             timed_out=timed_out,
+            tests_passed=passed,
         )
 
     # Chạy Mutation Testing khi và chỉ khi all_tests_passed == True (FR-03 & FR-07)
@@ -530,6 +630,7 @@ def run_tests(
             config=config,
             project_root=root_dir,
             executed_lines=(set(executed_lines) if executed_lines else None),
+            missing_lines=(set(missing_lines) if use_cov and not timed_out else None),
             reporter=rep,
         )
 

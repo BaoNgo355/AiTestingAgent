@@ -1,4 +1,4 @@
-"""Bộ Jinja2 Prompt Templates cho 4 tác vụ LLM: gen, fix, improve, eval (SRS v2.3.0 §17 Phụ lục A, B, C, D)."""
+"""Bộ Jinja2 Prompt Templates cho 4 tác vụ LLM: gen, fix, improve, eval (SRS v4.0.0 §17 Phụ lục A, B, C, D)."""
 
 from __future__ import annotations
 
@@ -101,7 +101,7 @@ Classified Error Category: {{ error_category }}
 3. For any failing `with pytest.raises(ExpectedException):` block (either `DID NOT RAISE` or raised a different exception):
    - Do NOT delete the `with pytest.raises(ExpectedException):` block!
    - Instead, change the arguments passed to the function inside `with pytest.raises(ExpectedException):` so that it actually triggers `ExpectedException` according to the `raise` conditions in the Reference Source Code (e.g., pass a wrong type like `1.5` or `"bad"` to trigger `TypeError`, or pass all-zero weights `[0, 0, 0]` / negative values `-1` to trigger `ValueError`).
-4. Keep ALL existing test functions ({{ existing_test_names | join(', ') }}). Do NOT delete or rename existing `test_*` functions.
+4. Keep ALL existing test functions{% if existing_test_names %} ({{ existing_test_names | join(', ') }}){% endif %}. Do NOT delete or rename existing `test_*` functions.
 5. Keep at least the same total number of `assert` statements and `with pytest.raises(...)` blocks.
 6. Do NOT add `@pytest.mark.skip`, `skipif`, `xfail`, or weaken `==` into `is not None`, `assert True`, `!=`, `>=`, `<=`.
 7. Return the COMPLETE fixed test file as raw Python code without markdown fences.
@@ -218,7 +218,8 @@ None (100% line coverage achieved)
 1. For each surviving mutant (for example, `line 12: >= -> >` or `+ -> -`), design a new `test_*` function that passes the exact boundary input where the original code and the mutated code produce DIFFERENT results.
 2. Assert the exact expected output using `assert actual == expected` or `with pytest.raises(SpecificException):` so the mutant is killed.
 3. Choose unique function names (`test_<target>_mutant_line_<N>_...`) that do not collide with existing test functions.
-4. Return ONLY raw Python code containing the new `test_*` functions (and necessary imports).
+4. Never add `@pytest.mark.skip`, `skipif`, `xfail`, or trivial tautologies (such as `assert True` or `assert x is not None` when a concrete value can be asserted).
+5. Return ONLY raw Python code containing the new `test_*` functions (and necessary imports).
 """
 )
 

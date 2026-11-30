@@ -1,4 +1,4 @@
-"""Chuẩn bị ngữ cảnh (Context Builder) cho 4 tác vụ LLM: gen, fix, improve, eval (SRS v2.3.0 §9.1)."""
+"""Chuẩn bị ngữ cảnh (Context Builder) cho 4 tác vụ LLM: gen, fix, improve, eval (SRS v4.0.0 §9.1)."""
 
 from __future__ import annotations
 
@@ -44,6 +44,15 @@ def build_gen_prompts(
     )
 
 
+def _truncate_output(text: str, max_chars: int = 6000) -> str:
+    """Giới hạn độ dài output traceback nếu quá dài để không tràn context window."""
+    trimmed = text.strip()
+    if len(trimmed) > max_chars:
+        half = max_chars // 2
+        return trimmed[:half] + "\n...[truncated]...\n" + trimmed[-half:]
+    return trimmed
+
+
 def build_fix_prompts(
     *,
     target_file: Path | str,
@@ -52,10 +61,11 @@ def build_fix_prompts(
     current_test_code: str,
     pytest_output: str,
     error_category: ErrorCategory = ErrorCategory.TEST_FAILURE,
+    source_analysis: SourceAnalysis | None = None,
     project_root: Path | str | None = None,
 ) -> tuple[str, str]:
     """Tạo cặp `(system_prompt, user_prompt)` cho tác vụ sửa lỗi test (`fix`)."""
-    src_analysis = analyze_source_code(
+    src_analysis = source_analysis or analyze_source_code(
         source_code, file_path=target_file, project_root=project_root
     )
     existing_names: list[str] = []
@@ -65,10 +75,7 @@ def build_fix_prompts(
     except SyntaxError:
         pass
 
-    # Giới hạn độ dài traceback nếu quá dài để không tràn context window
-    trimmed_output = pytest_output.strip()
-    if len(trimmed_output) > 6000:
-        trimmed_output = trimmed_output[:3000] + "\n...[truncated]...\n" + trimmed_output[-3000:]
+    trimmed_output = _truncate_output(pytest_output)
 
     return render_fix_prompt(
         target_file=str(target_file),
@@ -93,15 +100,14 @@ def build_targeted_fix_prompts(
     failing_test_names: list[str],
     pytest_output: str,
     error_category: ErrorCategory = ErrorCategory.TEST_FAILURE,
+    source_analysis: SourceAnalysis | None = None,
     project_root: Path | str | None = None,
 ) -> tuple[str, str]:
     """Tạo cặp `(system_prompt, user_prompt)` cho tác vụ sửa khoanh vùng riêng các hàm test bị fail."""
-    src_analysis = analyze_source_code(
+    src_analysis = source_analysis or analyze_source_code(
         source_code, file_path=target_file, project_root=project_root
     )
-    trimmed_output = pytest_output.strip()
-    if len(trimmed_output) > 6000:
-        trimmed_output = trimmed_output[:3000] + "\n...[truncated]...\n" + trimmed_output[-3000:]
+    trimmed_output = _truncate_output(pytest_output)
 
     return render_targeted_fix_prompt(
         target_file=str(target_file),
@@ -126,16 +132,17 @@ def build_improve_prompts(
     missing_lines: list[int] | None = None,
     existing_fixtures: list[str] | None = None,
     existing_helpers: list[str] | None = None,
+    source_analysis: SourceAnalysis | None = None,
     project_root: Path | str | None = None,
 ) -> tuple[str, str]:
     """Tạo cặp `(system_prompt, user_prompt)` cho pha `improve` trong Agent Loop."""
-    src_analysis = analyze_source_code(
+    src_analysis = source_analysis or analyze_source_code(
         source_code, file_path=target_file, project_root=project_root
     )
     src_lines = source_code.splitlines()
 
     mutant_details: list[dict[str, Any]] = []
-    for m in survived_mutants:
+    for m in survived_mutants[:30]:
         line_idx = m.line - 1
         orig_line = src_lines[line_idx].strip() if 0 <= line_idx < len(src_lines) else ""
         mutant_details.append(

@@ -27,5 +27,6 @@ where = ["."]
 include = ["aitest*"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 norecursedirs = [".aitest_backup", ".aitest_logs", "generated_tests", ".venv", "venv"]

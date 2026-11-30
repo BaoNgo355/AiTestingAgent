@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from typing import Iterator, Literal
 
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -49,6 +50,9 @@ class ProgressReporter:
 
     def warn(self, message: str) -> None:
         """In cảnh báo trong quá trình thực thi."""
+
+    def close_active_bars(self) -> None:
+        """Đóng toàn bộ thanh tiến trình/spinner đang hoạt động để khôi phục terminal."""
 
     @contextmanager
     def step(self, description: str, done_message: str | None = None) -> Iterator[None]:
@@ -154,6 +158,19 @@ class RichProgressReporter(ProgressReporter):
                 pass
             self._active_progress = None
 
+    def _stop_mutation_progress(self) -> None:
+        if self._mutation_progress is not None:
+            try:
+                self._mutation_progress.stop()
+            except Exception:
+                pass
+            self._mutation_progress = None
+            self._mutation_task_id = None
+
+    def close_active_bars(self) -> None:
+        self._stop_active_spinner()
+        self._stop_mutation_progress()
+
     def _print(self, message: str) -> None:
         if self.quiet:
             return
@@ -244,7 +261,7 @@ class RichProgressReporter(ProgressReporter):
         total_tok = prompt_tokens + completion_tokens + thinking_tokens
         think_part = f" + {thinking_tokens} thinking" if thinking_tokens > 0 else ""
         self._print(
-            f"  [dim]↳ LLM \\[{task_name}] ({model}): "
+            f"  [dim]↳ LLM \\[{escape_markup(task_name)}] ({escape_markup(model)}): "
             f"{prompt_tokens} prompt + {completion_tokens} completion{think_part} = {total_tok} tokens "
             f"({latency_ms / 1000.0:.2f}s)[/dim]"
         )
@@ -252,7 +269,8 @@ class RichProgressReporter(ProgressReporter):
     def on_mutation_start(self, total_mutants: int, target_file: str) -> None:
         if self.quiet:
             return
-        self._stop_active_spinner()
+        self.close_active_bars()
+        safe_target = escape_markup(target_file)
         if self.is_tty:
             prog = Progress(
                 SpinnerColumn(),
@@ -271,14 +289,14 @@ class RichProgressReporter(ProgressReporter):
             self._mutation_progress = prog
             prog.start()
             self._mutation_task_id = prog.add_task(
-                f"Mutation Testing ({target_file})",
+                f"Mutation Testing ({safe_target})",
                 total=total_mutants,
                 killed=0,
                 survived=0,
             )
         else:
             self.console.print(
-                f"• Bắt đầu Mutation Testing trên {target_file} ({total_mutants} mutants)..."
+                f"• Bắt đầu Mutation Testing trên {safe_target} ({total_mutants} mutants)..."
             )
 
     def on_mutant_tested(
@@ -303,14 +321,15 @@ class RichProgressReporter(ProgressReporter):
                 survived=survived_so_far,
             )
 
+        safe_mut = escape_markup(mutation)
         if status == "survived":
             self._print(
                 f"  [yellow]⚠ Mutant survived[/yellow] \\[{index}/{total}] dòng {lineno}: "
-                f"[bold]{mutation}[/bold]"
+                f"[bold]{safe_mut}[/bold]"
             )
         elif self.verbose:
             self._print(
-                f"  [dim]✓ Mutant {status} \\[{index}/{total}] dòng {lineno}: {mutation}[/dim]"
+                f"  [dim]✓ Mutant {status} \\[{index}/{total}] dòng {lineno}: {safe_mut}[/dim]"
             )
 
     def on_mutation_end(
@@ -324,13 +343,7 @@ class RichProgressReporter(ProgressReporter):
     ) -> None:
         if self.quiet:
             return
-        if self._mutation_progress is not None:
-            try:
-                self._mutation_progress.stop()
-            except Exception:
-                pass
-            self._mutation_progress = None
-            self._mutation_task_id = None
+        self._stop_mutation_progress()
 
         sec = duration_ms / 1000.0
         if score_pct is not None:

@@ -1,4 +1,4 @@
-"""Kịch bản thực nghiệm tự động đối sánh Baseline A (`--baseline`) vs Agent B (`aitest agent`) theo SRS v3.0.0 §16.
+"""Kịch bản thực nghiệm tự động đối sánh Baseline A (`--baseline`) vs Agent B (`aitest agent`) theo SRS v4.0.0 §16.
 
 Cách dùng:
     python scripts/run_experiment.py [--runs 3] [--max-iters 3] [--threshold 8.0] [--files examples/calculator.py ...]
@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 
@@ -23,7 +24,7 @@ from aitest.agent import AgentRunResult, run_agent_loop
 from aitest.config import AitestConfig, load_config
 from aitest.progress import RichProgressReporter
 from aitest.reporting import render_experiment_csv, render_experiment_html
-from aitest.utils import atomic_write_text, utc_now_iso
+from aitest.utils import atomic_write_text, discover_project_root, utc_now_iso
 
 DEFAULT_EXAMPLE_FILES: tuple[str, ...] = (
     "examples/calculator.py",
@@ -36,10 +37,10 @@ DEFAULT_EXAMPLE_FILES: tuple[str, ...] = (
 console = Console()
 
 
-def mean_std(values: list[float]) -> tuple[float, float]:
-    """Tính giá trị Trung bình (Mean) và Độ lệch chuẩn mẫu (SD)."""
+def mean_std(values: list[float]) -> tuple[float | None, float | None]:
+    """Tính giá trị Trung bình (Mean) và Độ lệch chuẩn mẫu (SD); trả về `(None, None)` nếu rỗng."""
     if not values:
-        return 0.0, 0.0
+        return None, None
     m = statistics.mean(values)
     sd = statistics.stdev(values) if len(values) >= 2 else 0.0
     return round(m, 2), round(sd, 2)
@@ -49,20 +50,50 @@ def fmt_mean_sd(values: list[float], unit: str = "") -> str:
     if not values:
         return "N/A"
     m, sd = mean_std(values)
+    assert m is not None and sd is not None
     return f"{m:.2f} ± {sd:.2f}{unit}"
+
+
+def _metric_block(values: list[float], unit: str = "") -> dict[str, Any]:
+    m, sd = mean_std(values)
+    return {
+        "mean": m,
+        "sd": sd,
+        "formatted": fmt_mean_sd(values, unit),
+    }
 
 
 def summarize_branch_runs(runs: list[AgentRunResult]) -> dict[str, Any]:
     """Tổng hợp thống kê Mean ± SD cho một nhánh thực nghiệm (Baseline A hoặc Agent B) theo SRS §16.4 & §16.5."""
     total_runs = len(runs)
     if total_runs == 0:
-        return {"total_runs": 0, "comparable_runs": 0}
+        empty_metric = {"mean": None, "sd": None, "formatted": "N/A"}
+        return {
+            "total_runs": 0,
+            "comparable_runs": 0,
+            "non_comparable_runs": 0,
+            "used_non_comparable_fallback": False,
+            "all_tests_passed_rate_pct": 0.0,
+            "report_comparable_rate_pct": 0.0,
+            "line_coverage_pct": dict(empty_metric),
+            "mutation_score_pct": dict(empty_metric),
+            "mutation_killed": dict(empty_metric),
+            "mutation_survived": dict(empty_metric),
+            "mutation_excluded": dict(empty_metric),
+            "test_count": dict(empty_metric),
+            "quality_guard_rejections": {"total": 0, "mean": None, "sd": None, "formatted": "N/A"},
+            "weighted_score": dict(empty_metric),
+            "llm_calls": dict(empty_metric),
+            "total_tokens": dict(empty_metric),
+            "runtime_sec": dict(empty_metric),
+        }
 
     passed_runs = [r for r in runs if r.final_report.execution.all_tests_passed]
     # Chỉ đưa các lần chạy có report_comparable == True vào bảng so sánh chính (§16.5)
     comparable_runs = [r for r in runs if r.final_report.report_comparable]
     non_comparable_runs = [r for r in runs if not r.final_report.report_comparable]
 
+    used_fallback = len(comparable_runs) == 0
     target_pool = comparable_runs if comparable_runs else runs
 
     cov_vals = [
@@ -92,69 +123,31 @@ def summarize_branch_runs(runs: list[AgentRunResult]) -> dict[str, Any]:
     token_vals = [float(r.total_tokens) for r in target_pool]
     runtime_vals = [r.runtime_sec for r in target_pool]
     guard_reject_vals = [float(r.quality_guard_rejections) for r in runs]
+    qgr_mean, qgr_sd = mean_std(guard_reject_vals)
 
     return {
         "total_runs": total_runs,
         "comparable_runs": len(comparable_runs),
         "non_comparable_runs": len(non_comparable_runs),
+        "used_non_comparable_fallback": used_fallback,
         "all_tests_passed_rate_pct": round((len(passed_runs) / total_runs) * 100.0, 2),
         "report_comparable_rate_pct": round((len(comparable_runs) / total_runs) * 100.0, 2),
-        "line_coverage_pct": {
-            "mean": mean_std(cov_vals)[0],
-            "sd": mean_std(cov_vals)[1],
-            "formatted": fmt_mean_sd(cov_vals, "%"),
-        },
-        "mutation_score_pct": {
-            "mean": mean_std(mut_vals)[0],
-            "sd": mean_std(mut_vals)[1],
-            "formatted": fmt_mean_sd(mut_vals, "%"),
-        },
-        "mutation_killed": {
-            "mean": mean_std(killed_vals)[0],
-            "sd": mean_std(killed_vals)[1],
-            "formatted": fmt_mean_sd(killed_vals),
-        },
-        "mutation_survived": {
-            "mean": mean_std(survived_vals)[0],
-            "sd": mean_std(survived_vals)[1],
-            "formatted": fmt_mean_sd(survived_vals),
-        },
-        "mutation_excluded": {
-            "mean": mean_std(excluded_vals)[0],
-            "sd": mean_std(excluded_vals)[1],
-            "formatted": fmt_mean_sd(excluded_vals),
-        },
-        "test_count": {
-            "mean": mean_std(test_count_vals)[0],
-            "sd": mean_std(test_count_vals)[1],
-            "formatted": fmt_mean_sd(test_count_vals),
-        },
+        "line_coverage_pct": _metric_block(cov_vals, "%"),
+        "mutation_score_pct": _metric_block(mut_vals, "%"),
+        "mutation_killed": _metric_block(killed_vals),
+        "mutation_survived": _metric_block(survived_vals),
+        "mutation_excluded": _metric_block(excluded_vals),
+        "test_count": _metric_block(test_count_vals),
         "quality_guard_rejections": {
             "total": int(sum(guard_reject_vals)),
-            "mean": mean_std(guard_reject_vals)[0],
-            "sd": mean_std(guard_reject_vals)[1],
+            "mean": qgr_mean,
+            "sd": qgr_sd,
             "formatted": fmt_mean_sd(guard_reject_vals),
         },
-        "weighted_score": {
-            "mean": mean_std(weighted_vals)[0],
-            "sd": mean_std(weighted_vals)[1],
-            "formatted": fmt_mean_sd(weighted_vals),
-        },
-        "llm_calls": {
-            "mean": mean_std(llm_call_vals)[0],
-            "sd": mean_std(llm_call_vals)[1],
-            "formatted": fmt_mean_sd(llm_call_vals),
-        },
-        "total_tokens": {
-            "mean": mean_std(token_vals)[0],
-            "sd": mean_std(token_vals)[1],
-            "formatted": fmt_mean_sd(token_vals),
-        },
-        "runtime_sec": {
-            "mean": mean_std(runtime_vals)[0],
-            "sd": mean_std(runtime_vals)[1],
-            "formatted": fmt_mean_sd(runtime_vals, "s"),
-        },
+        "weighted_score": _metric_block(weighted_vals),
+        "llm_calls": _metric_block(llm_call_vals),
+        "total_tokens": _metric_block(token_vals),
+        "runtime_sec": _metric_block(runtime_vals, "s"),
     }
 
 
@@ -246,6 +239,12 @@ def render_markdown_comparison_report(summary_data: dict[str, Any]) -> str:
         "",
     ]
 
+    if b_a.get("used_non_comparable_fallback") or b_b.get("used_non_comparable_fallback"):
+        lines.append(
+            "> **Lưu ý:** Một hoặc cả hai nhánh không có lần chạy nào đạt `report_comparable == true`; bảng trên đang tổng hợp trên toàn bộ các lần chạy hiện có."
+        )
+        lines.append("")
+
     delta_summary = summary_data.get("delta_analysis")
     if delta_summary and delta_summary.get("per_file"):
         wtl = delta_summary["win_tie_loss"]
@@ -287,16 +286,22 @@ def run_experiment(
     verbose: bool = False,
 ) -> dict[str, Any]:
     """Thực thi kịch bản đối sánh thực nghiệm Baseline A và Agent B trên tập file mẫu."""
-    root_dir = Path(project_root).resolve() if project_root else Path.cwd().resolve()
-    cli_overrides: dict[str, Any] = {}
+    if not target_files:
+        raise ValueError("Danh sách `target_files` không được rỗng.")
+    if runs_per_file < 1:
+        raise ValueError("`runs_per_file` phải >= 1.")
+
+    root_dir = Path(project_root).resolve() if project_root else discover_project_root()
+    cli_overrides: dict[str, Any] = {
+        "agent": {"max_iters": max_iters},
+        "eval": {"threshold_pass": threshold_pass},
+    }
     if model_override:
         cli_overrides["model"] = model_override
     if judge_model:
-        cli_overrides.setdefault("eval", {})["judge_model"] = judge_model
+        cli_overrides["eval"]["judge_model"] = judge_model
 
-    cfg: AitestConfig = load_config(cli_overrides=cli_overrides or None)
-    cfg.agent.max_iters = max_iters
-    cfg.eval.threshold_pass = threshold_pass
+    cfg: AitestConfig = load_config(cli_overrides=cli_overrides)
     reporter = RichProgressReporter(console=console, quiet=quiet, verbose=verbose)
 
     baseline_results: list[AgentRunResult] = []
@@ -305,17 +310,17 @@ def run_experiment(
 
     work_sandbox = Path(tempfile.mkdtemp(prefix="aitest_exp_tests_"))
     try:
-        for file_rel in target_files:
+        for file_idx, file_rel in enumerate(target_files, start=1):
             target_path = root_dir / file_rel
             stem = target_path.stem
             for run_idx in range(1, runs_per_file + 1):
                 if not quiet:
                     console.print(
-                        f"\n[bold cyan]>>> File: {file_rel} | Run {run_idx}/{runs_per_file}[/bold cyan]"
+                        f"\n[bold cyan]>>> File: {escape_markup(file_rel)} | Run {run_idx}/{runs_per_file}[/bold cyan]"
                     )
 
                 # 1. Nhánh Baseline A (--baseline)
-                test_file_a = work_sandbox / f"baseline_run_{run_idx}" / f"test_{stem}.py"
+                test_file_a = work_sandbox / f"f{file_idx}_baseline_run_{run_idx}" / f"test_{stem}.py"
                 res_a = run_agent_loop(
                     target_file=target_path,
                     config=cfg,
@@ -329,7 +334,7 @@ def run_experiment(
                 baseline_results.append(res_a)
 
                 # 2. Nhánh Agent B (Feedback-driven Agent Loop)
-                test_file_b = work_sandbox / f"agent_run_{run_idx}" / f"test_{stem}.py"
+                test_file_b = work_sandbox / f"f{file_idx}_agent_run_{run_idx}" / f"test_{stem}.py"
                 res_b = run_agent_loop(
                     target_file=target_path,
                     config=cfg,
@@ -382,6 +387,7 @@ def run_experiment(
                     }
                 )
     finally:
+        reporter.close_active_bars()
         shutil.rmtree(str(work_sandbox), ignore_errors=True)
 
     summary_a = summarize_branch_runs(baseline_results)
@@ -441,10 +447,10 @@ def run_experiment(
     console.print(table)
     console.print(
         Panel(
-            f"Đã lưu báo cáo JSON: [bold]{out_json_path}[/bold]\n"
-            f"Đã lưu báo cáo Markdown: [bold]{out_md_path}[/bold]\n"
-            f"Đã lưu báo cáo HTML (SVG): [bold]{out_html_path}[/bold]\n"
-            f"Đã lưu bảng CSV (Excel UTF-8 BOM): [bold]{out_csv_path}[/bold]",
+            f"Đã lưu báo cáo JSON: [bold]{escape_markup(str(out_json_path))}[/bold]\n"
+            f"Đã lưu báo cáo Markdown: [bold]{escape_markup(str(out_md_path))}[/bold]\n"
+            f"Đã lưu báo cáo HTML (SVG): [bold]{escape_markup(str(out_html_path))}[/bold]\n"
+            f"Đã lưu bảng CSV (Excel UTF-8 BOM): [bold]{escape_markup(str(out_csv_path))}[/bold]",
             title="Hoàn tất Thực nghiệm",
             border_style="green",
         )

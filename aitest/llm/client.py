@@ -119,7 +119,6 @@ def _strip_json_fences(raw_text: str) -> str:
 
 
 def _build_combined_prompt(
-    system_prompt: str,
     user_prompt: str,
     extra_messages: list[dict[str, str]] | None = None,
 ) -> str:
@@ -233,21 +232,6 @@ def _classify_sdk_exception(exc: Exception) -> AntigravityError:
     if any(
         marker in low
         for marker in (
-            "not found",
-            "not recognized",
-            "unknown model",
-            "invalid model",
-            "models/",
-            "404",
-        )
-    ):
-        return AntigravityModelNotFoundError(
-            f"Model không tồn tại hoặc chưa được hỗ trợ trên cấu hình hiện tại: {err_text[:350]}"
-        )
-
-    if any(
-        marker in low
-        for marker in (
             "quota",
             "rate limit",
             "too many requests",
@@ -260,8 +244,30 @@ def _classify_sdk_exception(exc: Exception) -> AntigravityError:
             f"Đã chạm hạn mức quota hoặc rate limit của Google Antigravity SDK: {err_text[:350]}"
         )
 
-    if "timeout" in low or "timed out" in low:
+    if any(
+        marker in low
+        for marker in (
+            "timeout",
+            "timed out",
+            "deadline_exceeded",
+            "504",
+        )
+    ):
         return AntigravityTimeoutError(f"Hết thời gian chờ Google Antigravity SDK: {err_text[:350]}")
+
+    if any(
+        marker in low
+        for marker in (
+            "not found",
+            "not recognized",
+            "unknown model",
+            "invalid model",
+            "404",
+        )
+    ):
+        return AntigravityModelNotFoundError(
+            f"Model không tồn tại hoặc chưa được hỗ trợ trên cấu hình hiện tại: {err_text[:350]}"
+        )
 
     if "ValidationError" in cls_name:
         return AntigravityServerError(f"Lỗi cấu hình/validation Google Antigravity SDK: {err_text[:350]}")
@@ -388,7 +394,7 @@ class AntigravityClient:
             else self.config.model
         )
         requested_label = resolved_model or SDK_DEFAULT_MODEL
-        full_prompt = _build_combined_prompt(system_prompt, user_prompt, extra_messages)
+        full_prompt = _build_combined_prompt(user_prompt, extra_messages)
 
         spec = SDKCallSpec(
             system_prompt=system_prompt,

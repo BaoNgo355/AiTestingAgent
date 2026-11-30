@@ -1,4 +1,4 @@
-"""Đánh giá chất lượng Unit Test theo mô hình 2 tầng: Chỉ số khách quan + LLM Rubric (SRS v3.0.0 §7 FR-05, §8, AC-09..AC-11, AC-18..AC-23)."""
+"""Đánh giá chất lượng Unit Test theo mô hình 2 tầng: Chỉ số khách quan + LLM Rubric (SRS v4.0.0 §7 FR-05, §8, AC-09..AC-11, AC-18..AC-23)."""
 
 from __future__ import annotations
 
@@ -63,8 +63,9 @@ def evaluate_test_suite(
             validated_target, config.paths.tests_dir, project_root=root_dir
         )
     )
-    if not resolved_test.is_absolute():
+    if not resolved_test.is_absolute() and not resolved_test.exists():
         resolved_test = root_dir / resolved_test
+    resolved_test = resolved_test.resolve()
 
     if not resolved_test.is_file():
         raise FileNotFoundError(
@@ -83,8 +84,8 @@ def evaluate_test_suite(
             reporter=rep,
         )
 
-    source_code = validated_target.read_text(encoding="utf-8")
-    test_code = resolved_test.read_text(encoding="utf-8")
+    source_code = validated_target.read_text(encoding="utf-8-sig")
+    test_code = resolved_test.read_text(encoding="utf-8-sig")
 
     execution = run_result.to_execution()
     objective_metrics = run_result.to_objective_metrics()

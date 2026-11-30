@@ -1,4 +1,4 @@
-"""Hiển thị kết quả CLI bằng Rich (Dashboard, Table, Panel), định tuyến Smart TTY và xuất báo cáo đa định dạng (SRS v3.1.0)."""
+"""Hiển thị kết quả CLI bằng Rich (Dashboard, Table, Panel), định tuyến Smart TTY và xuất báo cáo đa định dạng (SRS v4.0.0)."""
 
 from __future__ import annotations
 
@@ -155,7 +155,7 @@ def print_run_result(
         )
         table.add_row(
             "Mutation Score",
-            f"{mut_score_str} [Killed: {mut.mutation_killed}, Survived: {mut.mutation_survived}, Excluded: {mut.mutation_excluded}]",
+            f"{escape_markup(mut_score_str)} \\[Killed: {mut.mutation_killed or 0}, Survived: {mut.mutation_survived or 0}, Excluded: {mut.mutation_excluded or 0}]",
         )
 
     table.add_row("Thời gian chạy", f"{result.duration_ms} ms")
@@ -448,6 +448,28 @@ def _render_report_content(
     return render_eval_html(report, agent_result=agent_result, project_root=project_root)
 
 
+def _safe_stdout_print(text: str) -> None:
+    """In chuỗi UTF-8 ra stdout an toàn ngay cả khi Windows stdout đang dùng codepage cp1252."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        reconfig = getattr(sys.stdout, "reconfigure", None)
+        if callable(reconfig):
+            try:
+                reconfig(encoding="utf-8", errors="replace")
+                print(text)
+                return
+            except Exception:
+                pass
+        buf = getattr(sys.stdout, "buffer", None)
+        if buf is not None:
+            buf.write((text + "\n").encode("utf-8", errors="replace"))
+            buf.flush()
+            return
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def deliver_report(
     report: EvalReport,
     *,
@@ -519,7 +541,7 @@ def deliver_report(
                     project_root=project_root,
                 )
             )
-            print(emitted_text)
+            _safe_stdout_print(emitted_text)
     elif not tty or quiet:
         default_fmt = normalize_output_format(config_format)
         emitted_text = (
@@ -532,7 +554,7 @@ def deliver_report(
                 project_root=project_root,
             )
         )
-        print(emitted_text)
+        _safe_stdout_print(emitted_text)
 
     if emitted_text is not None:
         return emitted_text
@@ -552,5 +574,5 @@ def emit_eval_report_json(
     if output_file is not None:
         atomic_write_text(Path(output_file), json_text + "\n")
     if print_to_stdout:
-        print(json_text)
+        _safe_stdout_print(json_text)
     return json_text

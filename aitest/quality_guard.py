@@ -1,4 +1,4 @@
-"""Quality Guard (AST-aware): Kiểm tra hậu sửa test và phân tích AST Assertion Diff (SRS v2.3.0 §7 FR-04, AC-07)."""
+"""Quality Guard (AST-aware): Kiểm tra hậu sửa test và phân tích AST Assertion Diff (SRS v4.0.0 §7 FR-04, AC-07)."""
 
 from __future__ import annotations
 
@@ -25,49 +25,74 @@ def _is_len_call(node: ast.AST) -> bool:
     )
 
 
+def _eval_numeric_const(node: ast.AST) -> float | None:
+    """Trích xuất giá trị số thực từ hằng số AST (bao gồm `-1`, `+2`, `0.5`, loại trừ `bool`)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        inner = _eval_numeric_const(node.operand)
+        if inner is None:
+            return None
+        return -inner if isinstance(node.op, ast.USub) else inner
+    return None
+
+
 def _is_tautology_expr(test_expr: ast.AST) -> tuple[bool, str]:
     """Phát hiện biểu thức điều kiện trong `assert <test_expr>` có phải là tautology/tầm thường không."""
-    # 1. Hằng số trực tiếp: assert True, assert 1, assert "abc"
+    # 1. Hằng số trực tiếp hoặc container literal tĩnh: assert True, assert 1, assert [1]
     if isinstance(test_expr, ast.Constant):
         if bool(test_expr.value) is True:
             return True, f"Tautology hằng số luôn đúng (`assert {_unparse(test_expr)}`)"
         return True, f"Hằng số tĩnh trong assert (`assert {_unparse(test_expr)}`)"
+    if isinstance(test_expr, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+        return True, f"Tautology container literal tĩnh (`assert {_unparse(test_expr)}`)"
 
-    # 2. Phủ định của hằng số sai: assert not False, assert not 0, assert not None
+    # 2. Phủ định của hằng số sai hoặc container rỗng: assert not False, assert not 0, assert not []
     if isinstance(test_expr, ast.UnaryOp) and isinstance(test_expr.op, ast.Not):
         operand = test_expr.operand
         if isinstance(operand, ast.Constant) and bool(operand.value) is False:
             return True, f"Tautology phủ định hằng số sai (`assert {_unparse(test_expr)}`)"
+        if isinstance(operand, (ast.List, ast.Tuple, ast.Set, ast.Dict)) and not (
+            getattr(operand, "elts", None) or getattr(operand, "keys", None)
+        ):
+            return True, f"Tautology phủ định container rỗng (`assert {_unparse(test_expr)}`)"
 
     # 3. Phép so sánh tầm thường
+    if isinstance(test_expr, ast.Compare) and test_expr.ops:
+        # 3a. So sánh hai biểu thức giống hệt nhau trên mọi cặp kề nhau (kể cả x == x == x)
+        seq = [test_expr.left, *test_expr.comparators]
+        for idx, cmp_op in enumerate(test_expr.ops):
+            if idx + 1 < len(seq) and isinstance(cmp_op, (ast.Eq, ast.Is, ast.GtE, ast.LtE)):
+                if ast.dump(seq[idx], include_attributes=False) == ast.dump(seq[idx + 1], include_attributes=False):
+                    return True, f"Tautology so sánh một biểu thức với chính nó (`assert {_unparse(test_expr)}`)"
+
     if isinstance(test_expr, ast.Compare) and len(test_expr.ops) == 1 and len(test_expr.comparators) == 1:
         left = test_expr.left
         op = test_expr.ops[0]
         right = test_expr.comparators[0]
 
-        # 3a. So sánh hai biểu thức giống hệt nhau: assert x == x, assert 1 == 1
-        if isinstance(op, (ast.Eq, ast.Is, ast.GtE, ast.LtE)):
-            if ast.dump(left, include_attributes=False) == ast.dump(right, include_attributes=False):
-                return True, f"Tautology so sánh một biểu thức với chính nó (`assert {_unparse(test_expr)}`)"
+        # 3b. assert len(x) >= 0 / >= -1 / > -1 / != -1 (kể cả đảo vế)
+        r_num = _eval_numeric_const(right)
+        l_num = _eval_numeric_const(left)
+        if _is_len_call(left) and r_num is not None:
+            if (isinstance(op, ast.GtE) and r_num <= 0.0) or (
+                isinstance(op, (ast.Gt, ast.NotEq)) and r_num < 0.0
+            ):
+                return True, f"Tautology độ dài luôn không âm (`assert {_unparse(test_expr)}`)"
+        if _is_len_call(right) and l_num is not None:
+            if (isinstance(op, ast.LtE) and l_num <= 0.0) or (
+                isinstance(op, (ast.Lt, ast.NotEq)) and l_num < 0.0
+            ):
+                return True, f"Tautology độ dài luôn không âm (`assert {_unparse(test_expr)}`)"
 
-        # 3b. assert len(x) >= 0 hoặc assert 0 <= len(x)
-        if (
-            isinstance(op, ast.GtE)
-            and _is_len_call(left)
-            and isinstance(right, ast.Constant)
-            and isinstance(right.value, (int, float))
-            and right.value <= 0
-        ):
-            return True, f"Tautology độ dài luôn không âm (`assert {_unparse(test_expr)}`)"
-
-        if (
-            isinstance(op, ast.LtE)
-            and _is_len_call(right)
-            and isinstance(left, ast.Constant)
-            and isinstance(left.value, (int, float))
-            and left.value <= 0
-        ):
-            return True, f"Tautology độ dài luôn không âm (`assert {_unparse(test_expr)}`)"
+        # 3c. assert "" in s hoặc assert x in [x, ...]
+        if isinstance(op, ast.In):
+            if isinstance(left, ast.Constant) and left.value == "":
+                return True, f"Tautology chuỗi rỗng luôn nằm trong chuỗi (`assert {_unparse(test_expr)}`)"
+            if isinstance(right, (ast.List, ast.Tuple, ast.Set)):
+                left_dump = ast.dump(left, include_attributes=False)
+                if any(ast.dump(elt, include_attributes=False) == left_dump for elt in right.elts):
+                    return True, f"Tautology phần tử luôn nằm trong tập hợp chứa chính nó (`assert {_unparse(test_expr)}`)"
 
     # 4. Biểu thức boolean `or True`: assert x or True
     if isinstance(test_expr, ast.BoolOp) and isinstance(test_expr.op, ast.Or):
@@ -82,8 +107,12 @@ def _is_existence_or_type_only_check(test_expr: ast.AST) -> tuple[bool, str]:
     """Kiểm tra xem biểu thức có phải chỉ kiểm tra tồn tại (`is not None`, `isinstance`, `bool(x)`) không."""
     if isinstance(test_expr, ast.Compare) and len(test_expr.ops) == 1 and len(test_expr.comparators) == 1:
         op = test_expr.ops[0]
+        left = test_expr.left
         right = test_expr.comparators[0]
-        if isinstance(op, (ast.IsNot, ast.NotEq)) and isinstance(right, ast.Constant) and right.value is None:
+        if isinstance(op, (ast.IsNot, ast.NotEq)) and (
+            (isinstance(right, ast.Constant) and right.value is None)
+            or (isinstance(left, ast.Constant) and left.value is None)
+        ):
             return True, "Chỉ kiểm tra khác None (`is not None` / `!= None`)"
 
     if isinstance(test_expr, ast.Call) and isinstance(test_expr.func, ast.Name):
@@ -149,6 +178,11 @@ def _is_equivalent_bool_check(new_expr: ast.AST) -> bool:
             return True
         return False
 
+    if isinstance(new_expr, ast.BoolOp) and isinstance(new_expr.op, ast.Or):
+        return False
+    if isinstance(new_expr, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+        return False
+
     # `assert not expr` (không phải tautology, không phải kiểm tra tồn tại/kiểu)
     if isinstance(new_expr, ast.UnaryOp) and isinstance(new_expr.op, ast.Not):
         is_taut, _ = _is_tautology_expr(new_expr)
@@ -160,6 +194,27 @@ def _is_equivalent_bool_check(new_expr: ast.AST) -> bool:
     is_taut, _ = _is_tautology_expr(new_expr)
     is_exist, _ = _is_existence_or_type_only_check(new_expr)
     return not is_taut and not is_exist
+
+
+def _is_none_comparison(expr: ast.Compare, op_cls: type[ast.cmpop]) -> bool:
+    if len(expr.ops) != 1 or len(expr.comparators) != 1 or not isinstance(expr.ops[0], op_cls):
+        return False
+    left_none = isinstance(expr.left, ast.Constant) and expr.left.value is None
+    right_none = isinstance(expr.comparators[0], ast.Constant) and expr.comparators[0].value is None
+    return left_none or right_none
+
+
+def _extract_exc_names(exc_str: str) -> set[str]:
+    if not exc_str:
+        return set()
+    try:
+        node = ast.parse(exc_str, mode="eval").body
+    except SyntaxError:
+        return {exc_str.strip()}
+    if isinstance(node, ast.Tuple):
+        return {_unparse(elt) for elt in node.elts if _unparse(elt)}
+    name = _unparse(node)
+    return {name} if name else set()
 
 
 def _effective_assert_count(assertions: list[AssertionInfo]) -> int:
@@ -228,10 +283,21 @@ def _compare_single_assertion_pair(
         )
 
     if old_a.kind == "pytest_raises" and new_a.kind == "pytest_raises":
-        # Nếu hạ từ một exception cụ thể (ví dụ ValueError) xuống BaseException/Exception chung chung
+        if old_a.has_match and not new_a.has_match:
+            return AssertionDiffEntry(
+                test_name=test_name,
+                old_assertion=old_a.source,
+                new_assertion=new_a.source,
+                classification="weakened",
+                reason="Xóa tham số kiểm tra thông điệp `match=...` trong `pytest.raises`",
+            )
+        # Nếu hạ từ một exception cụ thể (ví dụ ValueError) xuống BaseException/Exception chung chung (hoặc tuple chứa chúng)
         old_exc = (old_a.raised_exception or "").strip()
         new_exc = (new_a.raised_exception or "").strip()
-        if old_exc not in ("Exception", "BaseException", "") and new_exc in ("Exception", "BaseException"):
+        old_exc_names = _extract_exc_names(old_exc)
+        new_exc_names = _extract_exc_names(new_exc)
+        broad = {"Exception", "BaseException"}
+        if old_exc_names and not (old_exc_names & broad) and (new_exc_names & broad):
             return AssertionDiffEntry(
                 test_name=test_name,
                 old_assertion=old_a.source,
@@ -311,6 +377,20 @@ def _compare_single_assertion_pair(
                     reason="Chuẩn hóa phép kiểm tra hằng số boolean tương đương",
                 )
 
+            # Cho phép chuẩn hóa `== None` -> `is None`
+            if (
+                _is_none_comparison(old_expr, ast.Eq)
+                and isinstance(new_expr, ast.Compare)
+                and _is_none_comparison(new_expr, ast.Is)
+            ):
+                return AssertionDiffEntry(
+                    test_name=test_name,
+                    old_assertion=old_a.source,
+                    new_assertion=new_a.source,
+                    classification="allowed_value_update",
+                    reason="Chuẩn hóa phép so sánh None (`== None` -> `is None`)",
+                )
+
             if not isinstance(new_expr, ast.Compare) or len(new_expr.ops) != 1:
                 return AssertionDiffEntry(
                     test_name=test_name,
@@ -348,6 +428,18 @@ def _compare_single_assertion_pair(
                 new_assertion=new_a.source,
                 classification="weakened",
                 reason="Hạ cấp từ biểu thức so sánh xuống biểu thức truthy đơn giản",
+            )
+        if (
+            isinstance(old_op, (ast.Gt, ast.GtE, ast.Lt, ast.LtE, ast.In))
+            and len(new_expr.ops) == 1
+            and isinstance(new_expr.ops[0], ast.NotEq)
+        ):
+            return AssertionDiffEntry(
+                test_name=test_name,
+                old_assertion=old_a.source,
+                new_assertion=new_a.source,
+                classification="weakened",
+                reason="Nới lỏng phép so sánh miền/tập hợp xuống `!=`",
             )
 
     return AssertionDiffEntry(
@@ -422,10 +514,10 @@ def _extract_absorbed_exc_vars(
     raise_pairs: list[tuple[AssertionInfo, AssertionInfo]],
 ) -> set[str]:
     """Tìm tên biến ngoại lệ (`as exc_info`) từ các khối `pytest.raises` đã nâng cấp lên `match=...`."""
-    upgraded_lines = {
-        o_r.lineno for o_r, n_r in raise_pairs if not o_r.has_match and n_r.has_match
+    upgraded_dumps = {
+        o_r.ast_dump for o_r, n_r in raise_pairs if not o_r.has_match and n_r.has_match
     }
-    if not upgraded_lines or not old_fn.source_code:
+    if not upgraded_dumps or not old_fn.source_code:
         return set()
 
     exc_vars: set[str] = set()
@@ -438,9 +530,8 @@ def _extract_absorbed_exc_vars(
         if isinstance(sub, (ast.With, ast.AsyncWith)):
             for item in sub.items:
                 if item.optional_vars is not None and isinstance(item.optional_vars, ast.Name):
-                    # Kiểm tra xem lệnh `with` này nằm trong nhóm `pytest.raises` được nâng cấp lên `match=`
-                    ctx_src = _unparse(item.context_expr)
-                    if "raises" in ctx_src:
+                    ctx_dump = ast.dump(item.context_expr, include_attributes=False)
+                    if ctx_dump in upgraded_dumps:
                         exc_vars.add(item.optional_vars.id)
     return exc_vars
 
@@ -583,7 +674,7 @@ def check_quality_guard(
     for old_name in old_test_map:
         if old_name not in new_test_map:
             deleted_tests.append(old_name)
-    if deleted_tests:
+    if deleted_tests and cfg.min_test_count_ratio >= 1.0:
         reasons.append(f"Phát hiện hàm test cũ bị xóa: {', '.join(deleted_tests)}")
 
     if old_test_count > 0 and new_test_count < old_test_count * cfg.min_test_count_ratio:

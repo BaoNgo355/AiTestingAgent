@@ -1,4 +1,4 @@
-"""Định nghĩa toàn bộ Pydantic v2 schemas cho aitest theo SRS v3.0.0 §8."""
+"""Định nghĩa toàn bộ Pydantic v2 schemas cho aitest theo SRS v4.0.0 §8."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ RUBRIC_KEYS: tuple[str, ...] = (
     "determinism",
 )
 
-MutationStatusType = Literal["available", "disabled", "failed", "no_valid_mutants"]
+MutationStatusType = Literal["available", "disabled", "failed", "no_valid_mutants", "insufficient_mutants"]
 
 
 class ErrorCategory(str, Enum):
@@ -94,6 +94,10 @@ class Execution(BaseModel):
             expected_rate = self.tests_passed / total_executed
             if self.pass_rate is None:
                 self.pass_rate = round(expected_rate, 4)
+            elif abs(self.pass_rate - expected_rate) > 1e-3:
+                raise ValueError(
+                    f"pass_rate ({self.pass_rate}) không khớp với tests_passed / total_executed ({expected_rate:.4f})"
+                )
             if self.all_tests_passed and (self.exit_code != 0 or self.tests_failed > 0 or self.tests_passed == 0):
                 raise ValueError(
                     "all_tests_passed chỉ được là True khi exit_code == 0, tests_passed > 0 và tests_failed == 0"
@@ -145,6 +149,12 @@ class ObjectiveMetrics(BaseModel):
             if self.mutation_score_pct is not None or self.mutation_available:
                 raise ValueError(
                     "Khi mutation_status == 'no_valid_mutants', mutation_score_pct phải là None "
+                    "và mutation_available phải là False"
+                )
+        elif self.mutation_status == "insufficient_mutants":
+            if self.mutation_score_pct is not None or self.mutation_available:
+                raise ValueError(
+                    "Khi mutation_status == 'insufficient_mutants', mutation_score_pct phải là None "
                     "và mutation_available phải là False"
                 )
         return self
@@ -293,6 +303,10 @@ def build_eval_report(
     - weights_effective chuẩn hóa lại trên các tiêu chí có điểm != None.
     - weighted_score tính từ điểm gốc CHƯA làm tròn, chỉ làm tròn 2 chữ số thập phân ở bước xuất cuối.
     """
+    if set(weights.keys()) != set(RUBRIC_KEYS):
+        raise ValueError(
+            f"Tập key của weights ({sorted(weights.keys())}) phải khớp với RUBRIC_KEYS ({sorted(RUBRIC_KEYS)})"
+        )
     coverage_raw = clamp_score_10(objective_metrics.line_coverage_pct)
     mutation_raw = (
         clamp_score_10(objective_metrics.mutation_score_pct)

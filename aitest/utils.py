@@ -9,6 +9,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import subprocess
 import tempfile
 import uuid
 from pathlib import Path
@@ -18,10 +20,27 @@ from pydantic import BaseModel
 
 SINGLE_PY_FILE_ERROR_MSG = "MVP chỉ hỗ trợ một file Python (.py) đơn lẻ"
 
-_FENCED_BLOCK_RE = re.compile(
-    r"```(?:python|py)?\s*\r?\n(.*?)```",
-    re.DOTALL | re.IGNORECASE,
-)
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,})([a-zA-Z0-9_+-]*)\s*$")
+_PYTHON_FENCE_TAGS = frozenset({"python", "py", "python3"})
+
+
+def kill_process_tree(pid: int) -> None:
+    """Hủy toàn bộ cây tiến trình con khi subprocess vượt quá timeout hoặc bị ngắt."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def generate_run_id() -> str:
@@ -64,27 +83,80 @@ def compute_file_hash(file_path: Path | str) -> str:
     return f"sha256:{h.hexdigest()}"
 
 
+def _extract_fenced_blocks(text: str) -> list[tuple[str, str]]:
+    """Tách các khối markdown fence theo từng dòng, tôn trọng số lượng backtick mở/đóng."""
+    blocks: list[tuple[str, str]] = []
+    lines = text.splitlines()
+    in_block = False
+    open_ticks = 0
+    open_tag = ""
+    buf: list[str] = []
+
+    for line in lines:
+        if not in_block:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                in_block = True
+                open_ticks = len(m.group(1))
+                open_tag = m.group(2).strip().lower()
+                buf = []
+        else:
+            stripped = line.strip()
+            if stripped.startswith("`") and set(stripped) == {"`"} and len(stripped) >= open_ticks:
+                blocks.append((open_tag, "\n".join(buf)))
+                in_block = False
+                open_ticks = 0
+                open_tag = ""
+                buf = []
+            else:
+                buf.append(line)
+
+    if in_block and buf:
+        blocks.append((open_tag, "\n".join(buf)))
+    return blocks
+
+
 def sanitize_code_block(raw_text: str) -> str:
     """Làm sạch đầu ra từ LLM để lấy mã nguồn Python thuần túy (AC-04, NFR-08).
 
-    - Nếu chuỗi chứa các khối markdown fence ```python ... ``` hoặc ``` ... ```,
-      trích xuất nội dung bên trong.
-    - Nếu chỉ có dòng mở/đóng ``` ở đầu hoặc cuối chuỗi, cắt bỏ sạch.
+    - Nếu chuỗi là mã Python hợp lệ (không mở đầu bằng markdown fence), giữ nguyên
+      để tránh regex cắt cụt chuỗi literal có chứa ```` ``` ```` bên trong.
+    - Nếu chuỗi chứa các khối markdown fence, ưu tiên trích xuất các khối ``python``/``py``/``python3``;
+      nếu chỉ có khối không gắn nhãn, giữ các khối Python hợp lệ và bỏ qua khối ngôn ngữ khác.
     """
-    if not raw_text:
+    if not raw_text or not raw_text.strip():
         return ""
 
     text = raw_text.strip()
 
-    # Trường hợp 1: Có các cặp ```...``` hoàn chỉnh
-    matches = _FENCED_BLOCK_RE.findall(text)
-    if matches:
-        # Nếu chỉ có 1 khối hoặc nhiều khối code, ghép các khối code lại
-        cleaned_blocks = [m.strip() for m in matches if m.strip()]
-        if cleaned_blocks:
-            return "\n\n".join(cleaned_blocks) + "\n"
+    # Nếu bản thân text không bắt đầu bằng fence và parse được thành Python hợp lệ -> giữ nguyên
+    if not text.startswith("```"):
+        try:
+            ast.parse(text)
+            return text + "\n"
+        except SyntaxError:
+            pass
 
-    # Trường hợp 2: Có dòng ``` ở đầu hoặc cuối nhưng không khớp regex (ví dụ thiếu newline)
+    # Trường hợp 1: Tách các khối fence theo dòng
+    blocks = _extract_fenced_blocks(text)
+    if blocks:
+        py_tagged = [body.strip() for tag, body in blocks if tag in _PYTHON_FENCE_TAGS and body.strip()]
+        if py_tagged:
+            return "\n\n".join(py_tagged) + "\n"
+
+        untagged = [body.strip() for tag, body in blocks if tag == "" and body.strip()]
+        if untagged:
+            valid_untagged: list[str] = []
+            for blk in untagged:
+                try:
+                    ast.parse(blk)
+                    valid_untagged.append(blk)
+                except SyntaxError:
+                    pass
+            chosen = valid_untagged if valid_untagged else untagged
+            return "\n\n".join(chosen) + "\n"
+
+    # Trường hợp 2: Có dòng ``` ở đầu hoặc cuối (ví dụ thiếu newline hoặc đóng không khớp)
     lines = text.splitlines()
     if lines and lines[0].strip().startswith("```"):
         lines = lines[1:]
@@ -121,13 +193,56 @@ def atomic_write_text(
         dir=str(dest.parent),
     )
     tmp_path = Path(tmp_name)
+    fd_owned = True
     try:
-        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as tmp_file:
+        fobj = os.fdopen(fd, "w", encoding=encoding, newline="\n")
+        fd_owned = False
+        with fobj as tmp_file:
             tmp_file.write(content)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
         os.replace(str(tmp_path), str(dest))
     except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    return dest
+
+
+def atomic_write_bytes(target_path: Path | str, data: bytes) -> Path:
+    """Ghi dữ liệu nhị phân nguyên tử (bảo toàn 100% byte gốc như CRLF/BOM)."""
+    dest = Path(target_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest.name}.",
+        suffix=".tmp",
+        dir=str(dest.parent),
+    )
+    tmp_path = Path(tmp_name)
+    fd_owned = True
+    try:
+        fobj = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fobj as tmp_file:
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(str(tmp_path), str(dest))
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if tmp_path.exists():
             try:
                 tmp_path.unlink()
@@ -151,24 +266,29 @@ def backup_file(
     if not src.is_file():
         return None
 
-    effective_run_id = run_id or generate_run_id()
+    raw_run_id = run_id or generate_run_id()
+    effective_run_id = re.sub(r"[^a-zA-Z0-9_.-]+", "_", raw_run_id).strip("_") or "run"
     dest_dir = Path(backup_root) / effective_run_id
     if subdir:
         dest_dir = dest_dir / subdir
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     backup_path = dest_dir / f"{src.name}.bak"
+    counter = 2
+    while backup_path.exists():
+        backup_path = dest_dir / f"{src.name}.{counter}.bak"
+        counter += 1
     shutil.copy2(str(src), str(backup_path))
     return backup_path
 
 
 def restore_backup(backup_path: Path | str, target_path: Path | str) -> Path:
-    """Khôi phục file từ bản backup bằng cơ chế Atomic Write."""
+    """Khôi phục file từ bản backup bằng cơ chế Atomic Write (bảo toàn byte gốc)."""
     b_path = Path(backup_path)
     if not b_path.is_file():
         raise FileNotFoundError(f"Không tìm thấy file backup: {b_path}")
-    content = b_path.read_text(encoding="utf-8")
-    return atomic_write_text(target_path, content, encoding="utf-8")
+    data = b_path.read_bytes()
+    return atomic_write_bytes(target_path, data)
 
 
 def save_raw_log(
@@ -181,8 +301,9 @@ def save_raw_log(
     base = Path(log_dir)
     base.mkdir(parents=True, exist_ok=True)
     safe_label = re.sub(r"[^a-zA-Z0-9_.-]+", "_", label).strip("_") or "log"
-    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    file_path = base / f"{timestamp}_{run_id[:8]}_{safe_label}.log"
+    safe_run = re.sub(r"[^a-zA-Z0-9_-]+", "_", (run_id or "")[:8]).strip("_") or "run"
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+    file_path = base / f"{timestamp}_{safe_run}_{safe_label}.log"
     atomic_write_text(file_path, content)
     return file_path
 
@@ -208,7 +329,7 @@ def discover_project_root(start_path: Path | str | None = None) -> Path:
 
 
 def ensure_pytest_imported(code: str) -> str:
-    """Đảm bảo `import pytest` luôn có mặt ở đầu file nếu mã test có sử dụng biến `pytest`."""
+    """Đảm bảo `import pytest` luôn có mặt (sau docstring và `from __future__`) nếu mã test dùng `pytest`."""
     if not code.strip():
         return code
     try:
@@ -217,14 +338,24 @@ def ensure_pytest_imported(code: str) -> str:
         return code
 
     has_pytest_import = False
-    for node in tree.body:
+    insert_after_lineno = 0
+    for idx, node in enumerate(tree.body):
+        if (
+            idx == 0
+            and isinstance(node, ast.Expr)
+            and isinstance(getattr(node, "value", None), ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            insert_after_lineno = max(insert_after_lineno, getattr(node, "end_lineno", node.lineno) or node.lineno)
+        elif isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            insert_after_lineno = max(insert_after_lineno, getattr(node, "end_lineno", node.lineno) or node.lineno)
+
         if isinstance(node, ast.Import):
             if any(alias.name == "pytest" and alias.asname is None for alias in node.names):
                 has_pytest_import = True
-                break
-        elif isinstance(node, ast.ImportFrom) and node.module == "pytest":
-            has_pytest_import = True
-            break
+        elif isinstance(node, ast.ImportFrom):
+            if any(alias.name == "pytest" and alias.asname is None for alias in node.names):
+                has_pytest_import = True
 
     if has_pytest_import:
         return code
@@ -232,9 +363,19 @@ def ensure_pytest_imported(code: str) -> str:
     uses_pytest_name = any(
         isinstance(sub, ast.Name) and sub.id == "pytest" for sub in ast.walk(tree)
     )
-    if uses_pytest_name:
+    if not uses_pytest_name:
+        return code
+
+    if insert_after_lineno <= 0:
         return f"import pytest\n{code}"
-    return code
+
+    lines = code.splitlines(keepends=True)
+    if insert_after_lineno > len(lines):
+        insert_after_lineno = len(lines)
+    if lines and insert_after_lineno > 0 and not lines[insert_after_lineno - 1].endswith(("\n", "\r")):
+        lines[insert_after_lineno - 1] += "\n"
+    lines.insert(insert_after_lineno, "import pytest\n")
+    return "".join(lines)
 
 
 def validate_single_python_file(target_path: Path | str) -> Path:
@@ -258,7 +399,7 @@ def validate_single_python_file(target_path: Path | str) -> Path:
     if not path.is_file():
         raise FileNotFoundError(f"Không tìm thấy file mã nguồn: {path}")
 
-    source = path.read_text(encoding="utf-8")
+    source = path.read_text(encoding="utf-8-sig")
     try:
         ast.parse(source, filename=str(path))
     except SyntaxError as exc:
@@ -300,7 +441,7 @@ _STDLIB_AND_TEST_MODULES: frozenset[str] = frozenset(
 def _extract_non_stdlib_imports(test_file_path: Path) -> set[str]:
     """Trích xuất tập tên module không thuộc thư viện chuẩn/pytest được import trong file test."""
     try:
-        tree = ast.parse(test_file_path.read_text(encoding="utf-8"), filename=str(test_file_path))
+        tree = ast.parse(test_file_path.read_text(encoding="utf-8-sig"), filename=str(test_file_path))
     except (SyntaxError, OSError):
         return set()
 
@@ -339,9 +480,12 @@ def resolve_test_file_path(
     check_path = (
         default_rel if default_rel.is_absolute() else (root / default_rel)
     )
+    target_candidate = (
+        target if target.is_absolute() else (target if target.exists() else (root / target))
+    )
 
-    if check_path.is_file() and target.exists():
-        target_abs = target.resolve()
+    if check_path.is_file() and target_candidate.is_file():
+        target_abs = target_candidate.resolve()
         try:
             rel_parts = list(target_abs.relative_to(root).with_suffix("").parts)
         except ValueError:

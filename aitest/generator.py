@@ -1,4 +1,4 @@
-"""Sinh Unit Test mới và thuật toán Safe Append (SRS v2.3.0 §7 FR-02, §8.4, §12.1, AC-02, AC-03, AC-04, AC-17)."""
+"""Sinh Unit Test mới và thuật toán Safe Append (SRS v4.0.0 §7 FR-02, §8.4, §12.1, AC-02, AC-03, AC-04, AC-17)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from aitest import __version__
 from aitest.analyzer import (
-     _normalized_function_body_dump,
+    _normalized_function_body_dump,
     analyze_source_file,
     analyze_test_code,
 )
@@ -158,6 +158,51 @@ def format_python_test_layout(
     return result
 
 
+def _extract_top_level_constants(tree: ast.Module) -> dict[str, tuple[str, str]]:
+    """Trích xuất các phép gán hằng số/biến cấp module (loại trừ `pytestmark`): `{name: (ast_dump, source)}`."""
+    consts: dict[str, tuple[str, str]] = {}
+    for node in tree.body:
+        name: str | None = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name = node.target.id
+        if name and name != "pytestmark":
+            consts[name] = (ast.dump(node, include_attributes=False), ast.unparse(node).strip())
+    return consts
+
+
+def _hoist_future_imports(code: str, future_imports: list[str]) -> str:
+    """Chèn các câu lệnh `from __future__ import ...` vào đầu file (sau docstring và comment đầu file)."""
+    if not future_imports:
+        return code
+    lines = code.splitlines(keepends=True)
+    insert_idx = 0
+    while insert_idx < len(lines) and (
+        not lines[insert_idx].strip() or lines[insert_idx].lstrip().startswith("#")
+    ):
+        insert_idx += 1
+
+    try:
+        tree = ast.parse(code)
+        if (
+            tree.body
+            and isinstance(tree.body[0], ast.Expr)
+            and isinstance(getattr(tree.body[0], "value", None), ast.Constant)
+            and isinstance(tree.body[0].value.value, str)
+        ):
+            doc_end = getattr(tree.body[0], "end_lineno", tree.body[0].lineno) or tree.body[0].lineno
+            insert_idx = max(insert_idx, doc_end)
+    except SyntaxError:
+        pass
+
+    future_block = [f"{imp.strip()}\n" for imp in future_imports]
+    if insert_idx > 0 and insert_idx <= len(lines) and not lines[insert_idx - 1].endswith(("\n", "\r")):
+        lines[insert_idx - 1] += "\n"
+    lines[insert_idx:insert_idx] = future_block
+    return "".join(lines)
+
+
 def safe_merge_and_append(
     *,
     test_file: Path | str,
@@ -175,21 +220,15 @@ def safe_merge_and_append(
     1. Sanitize & Parse AST đoạn code mới (`new_code`). Nếu lỗi cú pháp -> lưu raw log vào `.aitest_logs/`,
        không chạm vào file cũ và ném `TestGenerationSyntaxError`.
     2. Nếu file test chưa tồn tại hoặc `mode == 'overwrite'`:
-       - Backup file cũ (nếu tồn tại).
        - Kiểm tra có ít nhất 1 hàm `test_*`.
+       - Backup file cũ (nếu tồn tại).
        - Atomic write kèm kiểm tra `ast.parse()`.
     3. Nếu file test đã tồn tại và `mode == 'append'`:
-       - Backup file cũ vào `.aitest_backup/<run_id>/`.
        - Parse AST file test cũ (`old_tree`) và đoạn mới (`new_tree`).
-       - Kiểm tra xung đột fixture (`@pytest.fixture`) và helper: nếu trùng tên nhưng khác chữ ký/nội dung AST ->
-         ném `SafeAppendConflictError`, giữ nguyên file cũ.
-       - Lọc các câu lệnh import mới chưa có trong file cũ.
-       - Với mỗi hàm `test_*` mới:
-         * Chưa tồn tại tên -> thêm mới.
-         * Trùng tên + cùng cấu trúc AST thân hàm (`normalized_body_dump`) -> bỏ qua (skip).
-         * Trùng tên + khác nội dung -> tự động đổi tên thành `test_x__2` (hoặc `__3`...).
-       - Ghép sau dòng phân cách `# --- aitest: appended <ISO8601> ---`.
-       - Parse AST toàn bộ file kết quả lần cuối và ghi bằng Atomic Write (`os.replace`).
+       - Kiểm tra xung đột fixture (`@pytest.fixture`), helper và hằng số module-level.
+       - Lọc các câu lệnh import mới chưa có trong file cũ (hoist `from __future__` lên đầu file).
+       - Dedup / tự động đổi tên `test_x__2` với các hàm test trùng tên khác nội dung.
+       - Backup file test cũ nếu có thay đổi cần ghi, rồi Atomic Write (`os.replace`).
     """
     effective_run_id = run_id or generate_run_id()
     dest_path = Path(test_file)
@@ -210,17 +249,29 @@ def safe_merge_and_append(
 
     # Trường hợp 1: File test chưa tồn tại hoặc chế độ overwrite
     if not dest_path.is_file() or mode == "overwrite":
+        if new_analysis.test_count == 0:
+            log_file = save_raw_log(log_dir, effective_run_id, "no_tests_gen", new_code)
+            raise SafeAppendError(
+                f"Mã test mới không chứa bất kỳ hàm `test_*` nào (đã lưu raw log tại '{log_file}')"
+            )
         existed = dest_path.is_file()
         bak = (
             backup_file(dest_path, backup_root=backup_dir, run_id=effective_run_id)
             if existed
             else None
         )
-        atomic_write_text(
-            dest_path,
-            format_python_test_layout(cleaned_new, header_comment=header_comment),
-            verify_python_ast=True,
-        )
+        formatted_out = format_python_test_layout(cleaned_new, header_comment=header_comment)
+        try:
+            atomic_write_text(
+                dest_path,
+                formatted_out,
+                verify_python_ast=True,
+            )
+        except SyntaxError as exc:
+            log_file = save_raw_log(log_dir, effective_run_id, "syntax_error_gen", formatted_out)
+            raise TestGenerationSyntaxError(
+                f"Mã test sau format có lỗi cú pháp Python (đã lưu raw log tại '{log_file}'): {exc}"
+            ) from exc
         return SafeAppendResult(
             test_file=str(dest_path),
             mode="overwrite" if existed else "created",
@@ -232,10 +283,11 @@ def safe_merge_and_append(
         )
 
     # Trường hợp 2: File test đã tồn tại và mode == "append"
-    old_code = dest_path.read_text(encoding="utf-8")
+    old_code = dest_path.read_text(encoding="utf-8-sig")
+    old_tree = ast.parse(old_code, filename=str(dest_path))
     old_analysis = analyze_test_code(old_code, file_path=dest_path)
 
-    # 2a. Kiểm tra xung đột fixture và helper trước khi ghi bất kỳ thứ gì
+    # 2a. Kiểm tra xung đột fixture, helper và hằng số module-level trước khi ghi bất kỳ thứ gì
     old_fixtures = {f.name: f for f in old_analysis.fixtures}
     old_helpers = {h.name: h for h in old_analysis.helpers}
 
@@ -262,14 +314,25 @@ def safe_merge_and_append(
                 f"Xung đột helper: '{nh.name}' đã tồn tại trong file test với nội dung/chữ ký khác"
             )
 
-    # 2b. Backup file test cũ
-    bak = backup_file(dest_path, backup_root=backup_dir, run_id=effective_run_id)
+    old_consts = _extract_top_level_constants(old_tree)
+    new_consts = _extract_top_level_constants(new_tree)
+    new_const_blocks: list[str] = []
+    for cname, (cdump, csrc) in new_consts.items():
+        if cname in old_consts:
+            if old_consts[cname][0] != cdump:
+                raise SafeAppendConflictError(
+                    f"Xung đột hằng số module-level: '{cname}' đã tồn tại trong file test với giá trị khác"
+                )
+        else:
+            new_const_blocks.append(csrc)
 
-    # 2c. Lọc imports mới, fixtures/helpers mới và xử lý dedup/rename hàm test_*
+    # 2b. Lọc imports mới, fixtures/helpers mới và xử lý dedup/rename hàm test_*
     old_imports_set = set(old_analysis.imports)
     added_imports: list[str] = [
         imp for imp in new_analysis.imports if imp not in old_imports_set
     ]
+    future_imports = [imp for imp in added_imports if imp.startswith("from __future__ import ")]
+    regular_imports = [imp for imp in added_imports if not imp.startswith("from __future__ import ")]
 
     new_fixture_or_helper_blocks: list[str] = []
     for nf in new_analysis.fixtures:
@@ -281,7 +344,7 @@ def safe_merge_and_append(
 
     old_tests_map = {t.name: t for t in old_analysis.test_functions}
     old_class_names = {
-        n.name for n in ast.parse(old_code).body if isinstance(n, ast.ClassDef)
+        n.name for n in old_tree.body if isinstance(n, ast.ClassDef)
     }
     reserved_names = set(old_tests_map.keys()) | set(old_fixtures.keys()) | set(old_helpers.keys())
     reserved_class_names = old_class_names | set(old_fixtures.keys()) | set(old_helpers.keys())
@@ -301,11 +364,9 @@ def safe_merge_and_append(
                 added_tests.append(orig_name)
                 new_test_blocks.append(ast.unparse(node).strip())
             else:
-                # Nếu trùng tên với hàm test cũ và thân hàm giống hệt nhau -> skip
                 if orig_name in old_tests_map and old_tests_map[orig_name].normalized_body_dump == body_dump:
                     skipped_tests.append(orig_name)
                 else:
-                    # Trùng tên nhưng khác nội dung -> đổi tên thành test_x__2, test_x__3...
                     suffix = 2
                     while f"{orig_name}__{suffix}" in reserved_names:
                         suffix += 1
@@ -315,7 +376,6 @@ def safe_merge_and_append(
                     added_tests.append(renamed)
                     new_test_blocks.append(_rename_function_node(node, renamed))
         elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-            # Hỗ trợ các method test_* bên trong class Test*
             cls_copy = copy.deepcopy(node)
             orig_cls_name = cls_copy.name
             kept_body: list[ast.stmt] = []
@@ -356,34 +416,45 @@ def safe_merge_and_append(
 
             new_test_blocks.append(ast.unparse(cls_copy).strip())
 
-    # Nếu không có hàm test mới, fixture/helper mới hay import mới nào cần thêm -> giữ nguyên file cũ
-    if not new_test_blocks and not new_fixture_or_helper_blocks:
+    # Nếu không có hàm test mới, fixture/helper mới hay hằng số mới nào cần thêm -> giữ nguyên file cũ (không tạo backup)
+    if not new_test_blocks and not new_fixture_or_helper_blocks and not new_const_blocks:
         return SafeAppendResult(
             test_file=str(dest_path),
             mode="append",
-            backup_path=str(bak) if bak else None,
+            backup_path=None,
             added_tests=[],
             skipped_tests=skipped_tests,
             renamed_tests=renamed_tests,
             added_imports=[],
         )
 
+    # 2c. Backup file test cũ chỉ khi thực sự có nội dung mới cần ghi
+    bak = backup_file(dest_path, backup_root=backup_dir, run_id=effective_run_id)
+
     iso_ts = timestamp_iso or utc_now_iso()
     separator = f"# --- aitest: appended {iso_ts} ---"
 
     appended_parts: list[str] = [separator]
-    if added_imports:
-        appended_parts.append("\n".join(added_imports))
+    if regular_imports:
+        appended_parts.append("\n".join(regular_imports))
+    if new_const_blocks:
+        appended_parts.append("\n".join(new_const_blocks))
     if new_fixture_or_helper_blocks:
         appended_parts.append("\n\n".join(new_fixture_or_helper_blocks))
     if new_test_blocks:
         appended_parts.append("\n\n".join(new_test_blocks))
 
-    base_text = old_code.rstrip()
+    base_text = _hoist_future_imports(old_code.rstrip(), future_imports).rstrip()
     merged_code = base_text + "\n\n\n" + "\n\n\n".join(appended_parts) + "\n"
 
     # Kiểm tra ast.parse trên toàn bộ file kết quả và ghi nguyên tử
-    atomic_write_text(dest_path, merged_code, verify_python_ast=True)
+    try:
+        atomic_write_text(dest_path, merged_code, verify_python_ast=True)
+    except SyntaxError as exc:
+        log_file = save_raw_log(log_dir, effective_run_id, "syntax_error_merge", merged_code)
+        raise TestGenerationSyntaxError(
+            f"File test sau khi ghép bị lỗi cú pháp Python (đã lưu raw log tại '{log_file}'): {exc}"
+        ) from exc
 
     return SafeAppendResult(
         test_file=str(dest_path),
@@ -423,22 +494,23 @@ def generate_tests(
             validated_target, config.paths.tests_dir, project_root=root_dir
         )
     )
-    if not resolved_test.is_absolute():
+    if not resolved_test.is_absolute() and not resolved_test.exists():
         resolved_test = root_dir / resolved_test
+    resolved_test = resolved_test.resolve()
 
     effective_run_id = run_id or generate_run_id()
     with rep.step(
         f"Phân tích AST file nguồn '{validated_target.name}'",
         done_message=f"Đã phân tích AST '{validated_target.name}'",
     ):
-        source_code = validated_target.read_text(encoding="utf-8")
+        source_code = validated_target.read_text(encoding="utf-8-sig")
         source_analysis = analyze_source_file(validated_target, project_root=root_dir)
 
         existing_test_names: list[str] = []
         if resolved_test.is_file() and mode == "append" and not no_llm_dedup:
             try:
                 old_test_analysis = analyze_test_code(
-                    resolved_test.read_text(encoding="utf-8"),
+                    resolved_test.read_text(encoding="utf-8-sig"),
                     file_path=resolved_test,
                 )
                 existing_test_names = old_test_analysis.test_names

@@ -1,4 +1,4 @@
-"""Agent Orchestrator: Điều phối vòng lặp tự động gen -> run -> fix -> mutation -> eval -> improve và chế độ --baseline (SRS v2.3.0 §6.2, §6.3, §7 FR-06, §12.5, AC-13, AC-24)."""
+"""Agent Orchestrator: Điều phối vòng lặp tự động gen -> run -> fix -> mutation -> eval -> improve và chế độ --baseline (SRS v4.0.0 §6.2, §6.3, §7 FR-06, §12.5, AC-13, AC-24)."""
 
 from __future__ import annotations
 
@@ -10,24 +10,36 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from aitest import __version__
 from aitest.analyzer import analyze_test_code
 from aitest.config import AitestConfig
 from aitest.context import build_improve_prompts
-from aitest.evaluator import evaluate_test_suite
+from aitest.evaluator import _display_rel_path, evaluate_test_suite
 from aitest.fixer import extract_failing_test_names, fix_test_file
 from aitest.generator import SafeAppendError, generate_tests, safe_merge_and_append
 from aitest.llm.client import AntigravityClient
 from aitest.progress import NullProgressReporter, ProgressReporter
+from aitest.quality_guard import check_quality_guard
 from aitest.runner import run_tests
-from aitest.schemas import AgentIterationLog, ErrorCategory, EvalReport, RunResult
+from aitest.schemas import (
+    AgentIterationLog,
+    ErrorCategory,
+    EvalReport,
+    LLMAssessment,
+    Meta,
+    RunResult,
+    build_eval_report,
+)
 from aitest.utils import (
     atomic_write_text,
     backup_file,
+    compute_config_hash,
     discover_project_root,
     generate_run_id,
     resolve_test_file_path,
     restore_backup,
     sanitize_code_block,
+    utc_now_iso,
     validate_single_python_file,
 )
 
@@ -161,8 +173,9 @@ def run_agent_loop(
             validated_target, config.paths.tests_dir, project_root=root_dir
         )
     )
-    if not resolved_test.is_absolute():
+    if not resolved_test.is_absolute() and not resolved_test.exists():
         resolved_test = root_dir / resolved_test
+    resolved_test = resolved_test.resolve()
 
     effective_run_id = run_id or generate_run_id()
     eff_max_iters = max_iters if max_iters is not None else config.agent.max_iters
@@ -176,9 +189,13 @@ def run_agent_loop(
     )
     patience = config.agent.early_stop_patience
 
-    # Đồng bộ threshold_pass vào bản sao config cho evaluator
+    # Đồng bộ toàn bộ thông số hiệu dụng vào bản sao config cho evaluator và config_hash
     work_config = config.model_copy(deep=True)
     work_config.eval.threshold_pass = eff_threshold
+    work_config.agent.max_iters = eff_max_iters
+    work_config.agent.max_llm_calls = eff_max_calls
+    work_config.agent.max_total_tokens = eff_max_tokens
+    work_config.agent.max_runtime_sec = eff_max_runtime
 
     start_ns = time.perf_counter_ns()
     owns_client = llm_client is None
@@ -349,12 +366,11 @@ def run_agent_loop(
                         stop_reason = f"fix_failed:{fix_res.stop_reason}"
                     break
 
-            # Kiểm tra ngân sách chặt trước khi gọi LLM eval ở vòng >= 2
-            if iteration >= 2 and last_eval_report is not None:
-                b_reason = _budget_exceeded_reason()
-                if b_reason:
-                    stop_reason = b_reason
-                    break
+            # Kiểm tra ngân sách chặt trước khi gọi LLM eval
+            b_reason = _budget_exceeded_reason()
+            if b_reason:
+                stop_reason = b_reason
+                break
 
             # 3c. Khi all_tests_passed == True -> Đánh giá 2 tầng (eval)
             calls_before_eval = client.total_calls
@@ -474,8 +490,8 @@ def run_agent_loop(
                 subdir=f"improve_iter_{iteration}",
             )
 
-            source_code = validated_target.read_text(encoding="utf-8")
-            current_test_code = resolved_test.read_text(encoding="utf-8")
+            source_code = validated_target.read_text(encoding="utf-8-sig")
+            current_test_code = resolved_test.read_text(encoding="utf-8-sig")
             existing_fixtures: list[str] = []
             existing_helpers: list[str] = []
             try:
@@ -527,6 +543,7 @@ def run_agent_loop(
                 rep.warn(f"  [red]✗ Safe Append từ chối đoạn test improve:[/red] {exc}")
                 if bak_improve:
                     restore_backup(bak_improve, resolved_test)
+                pending_verified_run = curr_run
                 history.append(
                     AgentIterationLog(
                         iteration=iteration,
@@ -537,6 +554,53 @@ def run_agent_loop(
                         tokens_used=client.total_tokens - tokens_before_imp,
                         accepted=False,
                         reason=f"Safe Append từ chối đoạn test improve: {exc}",
+                    )
+                )
+                continue
+
+            if not append_res.added_tests:
+                if bak_improve:
+                    restore_backup(bak_improve, resolved_test)
+                pending_verified_run = curr_run
+                history.append(
+                    AgentIterationLog(
+                        iteration=iteration,
+                        action="improve",
+                        metrics_before=metrics_before_improve,
+                        metrics_after=metrics_before_improve,
+                        llm_calls=client.total_calls - calls_before_imp,
+                        tokens_used=client.total_tokens - tokens_before_imp,
+                        accepted=False,
+                        reason="Không có hàm test mới nào được thêm (toàn bộ bị trùng lặp)",
+                    )
+                )
+                continue
+
+            # Kiểm tra Quality Guard (chặn @pytest.mark.skip / xfail / tautology mới trong pha improve)
+            post_append_code = resolved_test.read_text(encoding="utf-8-sig")
+            guard_imp = check_quality_guard(
+                current_test_code,
+                post_append_code,
+                guard_config=work_config.fix.quality_guard,
+                allow_skip=work_config.fix.allow_skip,
+            )
+            if not guard_imp.passed:
+                guard_rejections += 1
+                reason_msg = "; ".join(guard_imp.reasons)
+                rep.warn(f"  [red]✗ Quality Guard từ chối đoạn test improve:[/red] {reason_msg}")
+                if bak_improve:
+                    restore_backup(bak_improve, resolved_test)
+                pending_verified_run = curr_run
+                history.append(
+                    AgentIterationLog(
+                        iteration=iteration,
+                        action="improve",
+                        metrics_before=metrics_before_improve,
+                        metrics_after=metrics_before_improve,
+                        llm_calls=client.total_calls - calls_before_imp,
+                        tokens_used=client.total_tokens - tokens_before_imp,
+                        accepted=False,
+                        reason=f"Quality Guard từ chối đoạn test improve: {reason_msg}",
                     )
                 )
                 continue
@@ -597,30 +661,37 @@ def run_agent_loop(
                                 run_id=effective_run_id,
                             )
                             if filtered_append.added_tests:
-                                filtered_run = run_tests(
-                                    target_file=validated_target,
-                                    config=work_config,
-                                    test_file=resolved_test,
-                                    project_root=root_dir,
-                                    enable_coverage=work_config.coverage.enabled,
-                                    enable_mutation=work_config.mutation.enabled,
-                                    reporter=rep,
+                                filtered_guard = check_quality_guard(
+                                    current_test_code,
+                                    resolved_test.read_text(encoding="utf-8-sig"),
+                                    guard_config=work_config.fix.quality_guard,
+                                    allow_skip=work_config.fix.allow_skip,
                                 )
-                                filtered_mut_pct = (
-                                    filtered_run.mutation.mutation_score_pct
-                                    if (filtered_run.mutation and filtered_run.mutation.mutation_available)
-                                    else None
-                                )
-                                filtered_mut_dropped = (
-                                    curr_mut_pct is not None
-                                    and filtered_mut_pct is not None
-                                    and filtered_mut_pct < curr_mut_pct - 1e-6
-                                )
-                                if filtered_run.all_tests_passed and not filtered_mut_dropped:
-                                    append_res = filtered_append
-                                    verify_run = filtered_run
-                                    mut_dropped = False
-                                    selective_used = True
+                                if filtered_guard.passed:
+                                    filtered_run = run_tests(
+                                        target_file=validated_target,
+                                        config=work_config,
+                                        test_file=resolved_test,
+                                        project_root=root_dir,
+                                        enable_coverage=work_config.coverage.enabled,
+                                        enable_mutation=work_config.mutation.enabled,
+                                        reporter=rep,
+                                    )
+                                    filtered_mut_pct = (
+                                        filtered_run.mutation.mutation_score_pct
+                                        if (filtered_run.mutation and filtered_run.mutation.mutation_available)
+                                        else None
+                                    )
+                                    filtered_mut_dropped = (
+                                        curr_mut_pct is not None
+                                        and filtered_mut_pct is not None
+                                        and filtered_mut_pct < curr_mut_pct - 1e-6
+                                    )
+                                    if filtered_run.all_tests_passed and not filtered_mut_dropped:
+                                        append_res = filtered_append
+                                        verify_run = filtered_run
+                                        mut_dropped = False
+                                        selective_used = True
                         except SafeAppendError:
                             pass
 
@@ -628,6 +699,7 @@ def run_agent_loop(
                 guard_rejections += 1
                 if bak_improve:
                     restore_backup(bak_improve, resolved_test)
+                pending_verified_run = curr_run
                 rb_reason = (
                     "Bộ test bị fail sau khi append hàm test mới"
                     if not verify_run.all_tests_passed
@@ -667,7 +739,7 @@ def run_agent_loop(
                     )
                 )
 
-        # Nếu dừng sớm trước khi có last_eval_report (ví dụ dừng ở 3b do lỗi không sửa được),
+        # Nếu dừng sớm trước khi có last_eval_report (ví dụ dừng ở 3b do lỗi không sửa được hoặc vượt ngân sách),
         # vẫn sinh EvalReport trạng thái cuối để trả về báo cáo chuẩn
         if last_eval_report is None:
             final_run = last_run_result or run_tests(
@@ -678,16 +750,54 @@ def run_agent_loop(
                 enable_mutation=False,
                 reporter=rep,
             )
-            last_eval_report = evaluate_test_suite(
-                target_file=validated_target,
-                config=work_config,
-                test_file=resolved_test,
-                run_result=final_run,
-                llm_client=client,
-                run_id=effective_run_id,
-                project_root=root_dir,
-                reporter=rep,
-            )
+            if stop_reason.startswith("budget_exceeded:"):
+                judge_req = work_config.eval.judge_model or work_config.effective_model_label
+                meta_fb = Meta(
+                    tool="aitest",
+                    version=__version__,
+                    generated_at=utc_now_iso(),
+                    target_file=_display_rel_path(validated_target, root_dir),
+                    test_file=_display_rel_path(resolved_test, root_dir),
+                    provider="antigravity",
+                    model_requested=work_config.effective_model_label,
+                    model_actual=client.last_model_actual,
+                    judge_model_requested=judge_req,
+                    judge_model_actual=None,
+                    vertex=work_config.llm.vertex,
+                    conversation_id=client.last_conversation_id,
+                    config_hash=compute_config_hash(work_config),
+                    run_id=effective_run_id,
+                )
+                llm_fb = LLMAssessment(
+                    correctness=0.0,
+                    readability=0.0,
+                    maintainability=0.0,
+                    isolation=0.0,
+                    robustness=0.0,
+                    determinism=0.0,
+                    issues=[],
+                    summary=f"Bỏ qua bước chấm điểm LLM Judge do đã chạm trần ngân sách tài nguyên ({stop_reason}).",
+                )
+                last_eval_report = build_eval_report(
+                    meta=meta_fb,
+                    execution=final_run.to_execution(),
+                    objective_metrics=final_run.to_objective_metrics(),
+                    llm_assessment=llm_fb,
+                    weights=work_config.eval.rubric.to_dict(),
+                    threshold_pass=work_config.eval.threshold_pass,
+                    correctness_cap_offset=work_config.eval.correctness_cap_offset,
+                )
+            else:
+                last_eval_report = evaluate_test_suite(
+                    target_file=validated_target,
+                    config=work_config,
+                    test_file=resolved_test,
+                    run_result=final_run,
+                    llm_client=client,
+                    run_id=effective_run_id,
+                    project_root=root_dir,
+                    reporter=rep,
+                )
 
         # Ghi lý do dừng cuối cùng vào phần tử cuối của history[] (§6.3)
         if history:

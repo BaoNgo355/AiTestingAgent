@@ -1,8 +1,9 @@
-"""Sửa test tự động có kiểm soát (Fixer) kèm Quality Guard và Rollback (SRS v2.3.0 §7 FR-04, §12.3, AC-06..AC-08)."""
+"""Sửa test tự động có kiểm soát (Fixer) kèm Quality Guard và Rollback (SRS v4.0.0 §7 FR-04, §12.3, AC-06..AC-08)."""
 
 from __future__ import annotations
 
 import ast
+import copy
 import difflib
 import re
 from pathlib import Path
@@ -64,7 +65,7 @@ class FixResult(BaseModel):
 
 
 _FAILED_NODEID_RE = re.compile(r"^FAILED\s+\S+?::([^\s\[]+)", re.MULTILINE)
-_FAILURE_HEADER_RE = re.compile(r"^_{3,}\s+(?:(?:[\w.]+\.)?(test_[^\s\[]+)(?:\[[^\]]*\])?)\s+_{3,}$", re.MULTILINE)
+_FAILURE_HEADER_RE = re.compile(r"^_{3,}\s+((?:[\w.]+\.)?test_[^\s\[]+)(?:\[[^\]]*\])?\s+_{3,}$", re.MULTILINE)
 
 
 def extract_failing_test_names(pytest_output: str) -> list[str]:
@@ -115,6 +116,10 @@ def _extract_targeted_test_context(
             src = ast.unparse(node).strip()
             if src:
                 header_parts.append(src)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            src = ast.unparse(node).strip()
+            if src and "pytestmark" not in src:
+                header_parts.append(src)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name in target_set:
                 s_ln, e_ln = _node_span(node)
@@ -124,12 +129,29 @@ def _extract_targeted_test_context(
                 src = ast.unparse(node).strip()
                 if src:
                     header_parts.append(src)
-        elif isinstance(node, ast.ClassDef) and not node.name.startswith("Test"):
-            src = ast.unparse(node).strip()
-            if src:
-                header_parts.append(src)
+        elif isinstance(node, ast.ClassDef):
+            if node.name.startswith("Test"):
+                kept_cls_body: list[ast.stmt] = []
+                cls_matched: list[str] = []
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
+                        qname = f"{node.name}.{item.name}"
+                        if qname in target_set:
+                            kept_cls_body.append(item)
+                            cls_matched.append(qname)
+                    else:
+                        kept_cls_body.append(item)
+                if cls_matched:
+                    cls_copy = copy.deepcopy(node)
+                    cls_copy.body = kept_cls_body
+                    failing_parts.append(ast.unparse(cls_copy).strip())
+                    matched_names.extend(cls_matched)
+            else:
+                src = ast.unparse(node).strip()
+                if src:
+                    header_parts.append(src)
 
-    if not failing_parts:
+    if not failing_parts or set(matched_names) != target_set:
         return None
 
     return "\n\n".join(header_parts), "\n\n".join(failing_parts), matched_names
@@ -288,8 +310,9 @@ def fix_test_file(
             validated_target, config.paths.tests_dir, project_root=root_dir
         )
     )
-    if not resolved_test.is_absolute():
+    if not resolved_test.is_absolute() and not resolved_test.exists():
         resolved_test = root_dir / resolved_test
+    resolved_test = resolved_test.resolve()
 
     if not resolved_test.is_file():
         raise FileNotFoundError(
@@ -336,7 +359,7 @@ def fix_test_file(
             final_run_result=curr_run,
         )
 
-    source_code = validated_target.read_text(encoding="utf-8")
+    source_code = validated_target.read_text(encoding="utf-8-sig")
     owns_client = llm_client is None
     client = llm_client or AntigravityClient(config)
 
@@ -353,12 +376,16 @@ def fix_test_file(
                 stop_reason = f"unfixable_error:{curr_run.error_category.value}"
                 break
 
-            current_test_code = resolved_test.read_text(encoding="utf-8")
-            bak_path = backup_file(
-                resolved_test,
-                backup_root=root_dir / config.output.backup_dir,
-                run_id=effective_run_id,
-                subdir=f"iter_{iter_idx}",
+            current_test_code = resolved_test.read_text(encoding="utf-8-sig")
+            bak_path = (
+                backup_file(
+                    resolved_test,
+                    backup_root=root_dir / config.output.backup_dir,
+                    run_id=effective_run_id,
+                    subdir=f"iter_{iter_idx}",
+                )
+                if not dry_run
+                else None
             )
 
             pytest_output = f"{curr_run.stdout}\n{curr_run.stderr}".strip()
@@ -558,13 +585,15 @@ def fix_test_file(
                 stop_reason = "mutation_score_dropped"
                 continue
 
+            cat_before = curr_run.error_category
             curr_run = new_run
+            extra_feedback = ""
             collected_diffs.extend(guard_res.assertion_diffs)
             if curr_run.all_tests_passed:
                 records.append(
                     FixIterationRecord(
                         iteration=iter_idx,
-                        error_category_before=initial_cat,
+                        error_category_before=cat_before,
                         guard_result=guard_res,
                         accepted=True,
                         all_tests_passed_after=True,
@@ -580,7 +609,7 @@ def fix_test_file(
             records.append(
                 FixIterationRecord(
                     iteration=iter_idx,
-                    error_category_before=curr_run.error_category,
+                    error_category_before=cat_before,
                     guard_result=guard_res,
                     accepted=True,
                     all_tests_passed_after=False,
