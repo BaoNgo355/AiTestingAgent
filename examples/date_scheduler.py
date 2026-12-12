@@ -18,6 +18,8 @@ def is_leap_year(year: int) -> bool:
 
 def days_in_month(year: int, month: int) -> int:
     """Trả về số ngày của một tháng trong năm."""
+    if year < 1:
+        raise ValueError("year must be a positive integer (>= 1)")
     if month < 1 or month > 12:
         raise ValueError("month must be between 1 and 12")
     if month in (1, 3, 5, 7, 8, 10, 12):

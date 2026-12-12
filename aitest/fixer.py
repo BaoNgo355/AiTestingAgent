@@ -161,13 +161,27 @@ def _extract_targeted_test_context(
 
 
 def _indent_python_block(code: str, indent: str) -> str:
-    """Thụt lề một khối hàm Python mà không làm hỏng các dòng tiếp nối của chuỗi multiline."""
+    """Thụt lề một khối hàm Python mà không làm hỏng các dòng tiếp nối của chuỗi/f-string multiline."""
     skip_lines: set[int] = set()
+    fstring_start_t = getattr(tokenize, "FSTRING_START", None)
+    fstring_mid_t = getattr(tokenize, "FSTRING_MIDDLE", None)
+    fstring_end_t = getattr(tokenize, "FSTRING_END", None)
     try:
+        fstring_depth = 0
+        fstring_open_line = 0
         for tok in tokenize.generate_tokens(io.StringIO(code).readline):
             if tok.type == tokenize.STRING and tok.end[0] > tok.start[0]:
-                for ln in range(tok.start[0] + 1, tok.end[0] + 1):
-                    skip_lines.add(ln)
+                skip_lines.update(range(tok.start[0] + 1, tok.end[0] + 1))
+            elif fstring_start_t is not None and tok.type == fstring_start_t:
+                if fstring_depth == 0:
+                    fstring_open_line = tok.start[0]
+                fstring_depth += 1
+            elif fstring_mid_t is not None and tok.type == fstring_mid_t and tok.end[0] > tok.start[0]:
+                skip_lines.update(range(tok.start[0] + 1, tok.end[0] + 1))
+            elif fstring_end_t is not None and tok.type == fstring_end_t:
+                fstring_depth = max(0, fstring_depth - 1)
+                if fstring_depth == 0 and tok.end[0] > fstring_open_line:
+                    skip_lines.update(range(fstring_open_line + 1, tok.end[0] + 1))
     except tokenize.TokenError:
         pass
 
@@ -205,9 +219,19 @@ def splice_fixed_test_functions(
     }
     new_imports: list[str] = []
     last_import_end = 0
-    for n in orig_tree.body:
+    for idx, n in enumerate(orig_tree.body):
+        if (
+            idx == 0
+            and isinstance(n, ast.Expr)
+            and isinstance(getattr(n, "value", None), ast.Constant)
+            and isinstance(n.value.value, str)
+        ):
+            last_import_end = max(last_import_end, getattr(n, "end_lineno", n.lineno))
+            continue
         if isinstance(n, (ast.Import, ast.ImportFrom)):
             last_import_end = max(last_import_end, getattr(n, "end_lineno", n.lineno))
+        else:
+            break
 
     for n in patch_tree.body:
         if isinstance(n, (ast.Import, ast.ImportFrom)):
@@ -427,7 +451,10 @@ def fix_test_file(
                     t_analysis = analyze_test_code(current_test_code, file_path=resolved_test)
                     failing_names = extract_failing_test_names(pytest_output)
                     matched_failing = [fn for fn in failing_names if fn in set(t_analysis.test_names)]
-                    if 0 < len(matched_failing) < t_analysis.test_count:
+                    if (
+                        len(matched_failing) == len(failing_names)
+                        and 0 < len(matched_failing) < t_analysis.test_count
+                    ):
                         targeted_ctx = _extract_targeted_test_context(current_test_code, matched_failing)
                         if targeted_ctx is not None:
                             use_targeted = True

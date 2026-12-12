@@ -39,6 +39,8 @@ def load_source_lines(
     project_root: Path | None = None,
 ) -> list[str]:
     """Đọc an toàn từng dòng mã nguồn mục tiêu để gắn ngữ cảnh vào báo cáo; trả về [] nếu không tìm thấy file."""
+    from aitest.utils import discover_project_root
+
     raw_path = Path(target_file)
     candidates: list[Path] = []
     if project_root is not None and not raw_path.is_absolute():
@@ -46,12 +48,14 @@ def load_source_lines(
     candidates.append(raw_path)
     if project_root is not None and raw_path.is_absolute():
         candidates.append(project_root / raw_path.name)
+    if project_root is None and not raw_path.is_absolute():
+        candidates.append(discover_project_root() / raw_path)
     candidates.append(Path.cwd() / raw_path)
 
     for cand in candidates:
         try:
             if cand.is_file():
-                return cand.read_text(encoding="utf-8", errors="replace").splitlines()
+                return cand.read_text(encoding="utf-8-sig", errors="replace").splitlines()
         except OSError:
             continue
     return []

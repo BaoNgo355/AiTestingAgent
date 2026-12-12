@@ -219,11 +219,9 @@ def _classify_sdk_exception(exc: Exception) -> AntigravityError:
             "permission_denied",
             "unauthenticated",
             "unauthorized",
-            "401",
-            "403",
             "default credentials were not found",
         )
-    ):
+    ) or re.search(r"\b(?:401|403)\b", low):
         return AntigravityAuthError(
             "Xác thực Google Antigravity SDK thất bại (API key hoặc quyền Vertex không hợp lệ). "
             "Kiểm tra lại `GEMINI_API_KEY` (https://aistudio.google.com/app/api-keys) hoặc ADC."
@@ -235,11 +233,10 @@ def _classify_sdk_exception(exc: Exception) -> AntigravityError:
             "quota",
             "rate limit",
             "too many requests",
-            "429",
             "resource_exhausted",
             "quota_exhausted",
         )
-    ):
+    ) or re.search(r"\b429\b", low):
         return AntigravityQuotaError(
             f"Đã chạm hạn mức quota hoặc rate limit của Google Antigravity SDK: {err_text[:350]}"
         )
@@ -250,9 +247,8 @@ def _classify_sdk_exception(exc: Exception) -> AntigravityError:
             "timeout",
             "timed out",
             "deadline_exceeded",
-            "504",
         )
-    ):
+    ) or re.search(r"\b504\b", low):
         return AntigravityTimeoutError(f"Hết thời gian chờ Google Antigravity SDK: {err_text[:350]}")
 
     if any(
@@ -262,9 +258,8 @@ def _classify_sdk_exception(exc: Exception) -> AntigravityError:
             "not recognized",
             "unknown model",
             "invalid model",
-            "404",
         )
-    ):
+    ) or re.search(r"\b404\b", low):
         return AntigravityModelNotFoundError(
             f"Model không tồn tại hoặc chưa được hỗ trợ trên cấu hình hiện tại: {err_text[:350]}"
         )

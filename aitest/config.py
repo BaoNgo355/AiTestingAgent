@@ -271,9 +271,12 @@ def _parse_dotenv_file(dotenv_path: Path) -> dict[str, str]:
         key, _, val = line.partition("=")
         key = key.strip()
         val = val.strip()
-        # Bỏ inline comment nếu không nằm trong dấu nháy
-        if val and val[0] in ("'", '"') and val[-1] == val[0]:
-            val = val[1:-1]
+        # Bỏ dấu nháy bao quanh (kể cả khi có inline comment phía sau) và bỏ inline comment nếu không nằm trong nháy
+        if val and val[0] in ("'", '"'):
+            quote = val[0]
+            end_q = val.find(quote, 1)
+            if end_q != -1:
+                val = val[1:end_q]
         elif "#" in val:
             val = val.split("#", 1)[0].strip()
         if key:

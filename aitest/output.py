@@ -224,7 +224,7 @@ def print_fix_result(console: Console, result: FixResult) -> None:
         lines.append("\n[bold cyan]Nhật ký AST Assertion Diff:[/bold cyan]")
         for d in result.assertion_diffs:
             lines.append(
-                f"  - [{escape_markup(d.classification)}] `{escape_markup(d.test_name)}`: "
+                f"  - \\[{escape_markup(d.classification)}] `{escape_markup(d.test_name)}`: "
                 f"`{escape_markup(d.old_assertion)}` -> `{escape_markup(d.new_assertion)}` ({escape_markup(d.reason)})"
             )
 

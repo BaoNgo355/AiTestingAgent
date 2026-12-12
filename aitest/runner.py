@@ -240,9 +240,12 @@ def _is_explicit_raise_at_frame(
 
 
 _FAILURE_SECTION_SPLIT_RE = re.compile(r"(?m)^_{3,}\s+.*?\s+_{3,}$")
-_PYTEST_FOOTER_BANNER_RE = re.compile(r"(?m)^={3,}\s+.*$")
+_PYTEST_FOOTER_BANNER_RE = re.compile(
+    r"(?m)^={3,}\s+(?:short test summary info|warnings summary|\d+\s+(?:failed|passed|error|errors|skipped|xfailed|xpassed)\b.*)\s*=*$",
+    re.IGNORECASE,
+)
 _ANY_EXC_RE = re.compile(
-    r"(?:^|\n)(?:E\s+)([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|StopIteration|StopAsyncIteration|GeneratorExit)(?:\s*:\s*(.*))?$"
+    r"(?m)^E\s+([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|StopIteration|StopAsyncIteration|GeneratorExit)(?:\s*:\s*([^\r\n]*))?$"
 )
 _ANCHORED_SYNTAX_ERR_RE = re.compile(r"(?m)^(?:E\s+)?(SyntaxError|IndentationError|TabError)\s*:")
 _ANCHORED_IMPORT_ERR_RE = re.compile(r"(?m)^(?:E\s+)?(ModuleNotFoundError|ImportError)\s*:\s*(.+)")

@@ -473,16 +473,34 @@ while True:
                 except Exception:
                     parent_mod = None
                     break
-            spec = importlib.util.spec_from_file_location(_INFERRED_MOD, _SANDBOX_TARGET)
-            if spec is None or spec.loader is None:
-                rc = 1
-            else:
-                mod = importlib.util.module_from_spec(spec)
+            existing_mod = sys.modules.get(_INFERRED_MOD)
+            existing_file = getattr(existing_mod, "__file__", None) or ""
+            if (
+                existing_mod is not None
+                and existing_file
+                and os.path.normcase(os.path.abspath(existing_file))
+                == os.path.normcase(os.path.abspath(_SANDBOX_TARGET))
+            ):
+                mod = existing_mod
                 for mod_name in _PRELOAD_NAMES:
                     sys.modules[mod_name] = mod
                 if parent_mod is not None and len(_mod_parts) >= 2:
                     setattr(parent_mod, _mod_parts[-1], mod)
-                spec.loader.exec_module(mod)
+                mod_loaded = True
+            else:
+                spec = importlib.util.spec_from_file_location(_INFERRED_MOD, _SANDBOX_TARGET)
+                if spec is None or spec.loader is None:
+                    mod_loaded = False
+                    rc = 1
+                else:
+                    mod = importlib.util.module_from_spec(spec)
+                    for mod_name in _PRELOAD_NAMES:
+                        sys.modules[mod_name] = mod
+                    if parent_mod is not None and len(_mod_parts) >= 2:
+                        setattr(parent_mod, _mod_parts[-1], mod)
+                    spec.loader.exec_module(mod)
+                    mod_loaded = True
+            if mod_loaded:
                 rc = int(
                     pytest.main(
                         [
@@ -604,10 +622,15 @@ class _MutantWorkerSession:
 
     def kill(self) -> None:
         if self._proc is not None:
+            if self._proc.stdin is not None:
+                try:
+                    self._proc.stdin.close()
+                except Exception:
+                    pass
             if self._proc.poll() is None:
                 _kill_process_tree(self._proc.pid)
             try:
-                self._proc.communicate(timeout=1.5)
+                self._proc.wait(timeout=1.5)
             except Exception:
                 pass
             self._proc = None

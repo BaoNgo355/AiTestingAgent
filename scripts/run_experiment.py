@@ -301,7 +301,11 @@ def run_experiment(
     if judge_model:
         cli_overrides["eval"]["judge_model"] = judge_model
 
-    cfg: AitestConfig = load_config(cli_overrides=cli_overrides)
+    cfg: AitestConfig = load_config(
+        config_path=(root_dir / "aitest.yaml") if project_root else None,
+        dotenv_path=(root_dir / ".env") if project_root else None,
+        cli_overrides=cli_overrides,
+    )
     reporter = RichProgressReporter(console=console, quiet=quiet, verbose=verbose)
 
     baseline_results: list[AgentRunResult] = []

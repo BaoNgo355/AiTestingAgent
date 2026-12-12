@@ -91,7 +91,7 @@ def _filter_failing_new_tests(
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
                     qname = f"{node.name}.{item.name}"
-                    if qname in drop_orig_names or item.name in failing_final_names or qname in failing_final_names:
+                    if qname in drop_orig_names or qname in failing_final_names:
                         continue
                     cls_tests += 1
                     remaining_tests += 1
@@ -257,6 +257,8 @@ def run_agent_loop(
         no_improve_streak: int = 0
         iterations_completed = 0
         pending_verified_run: RunResult | None = None
+        pending_verified_eval: EvalReport | None = None
+        eval_stale = False
 
         # Bước 3: Vòng lặp Agent (iteration = 1 .. eff_max_iters)
         for iteration in range(1, eff_max_iters + 1):
@@ -367,26 +369,29 @@ def run_agent_loop(
                         stop_reason = f"fix_failed:{fix_res.stop_reason}"
                     break
 
-            # Kiểm tra ngân sách chặt trước khi gọi LLM eval
-            b_reason = _budget_exceeded_reason()
-            if b_reason:
-                stop_reason = b_reason
-                break
-
-            # 3c. Khi all_tests_passed == True -> Đánh giá 2 tầng (eval)
+            # 3c. Khi all_tests_passed == True -> Đánh giá 2 tầng (eval) hoặc tái sử dụng khi improve bị rollback
             calls_before_eval = client.total_calls
             tokens_before_eval = client.total_tokens
-            eval_report = evaluate_test_suite(
-                target_file=validated_target,
-                config=work_config,
-                test_file=resolved_test,
-                run_result=curr_run,
-                llm_client=client,
-                run_id=effective_run_id,
-                project_root=root_dir,
-                reporter=rep,
-            )
+            if pending_verified_eval is not None:
+                eval_report = pending_verified_eval
+                pending_verified_eval = None
+            else:
+                b_reason = _budget_exceeded_reason()
+                if b_reason:
+                    stop_reason = b_reason
+                    break
+                eval_report = evaluate_test_suite(
+                    target_file=validated_target,
+                    config=work_config,
+                    test_file=resolved_test,
+                    run_result=curr_run,
+                    llm_client=client,
+                    run_id=effective_run_id,
+                    project_root=root_dir,
+                    reporter=rep,
+                )
             last_eval_report = eval_report
+            eval_stale = False
 
             curr_mut_pct = eval_report.objective_metrics.mutation_score_pct
             curr_cov_pct = eval_report.objective_metrics.line_coverage_pct
@@ -545,6 +550,7 @@ def run_agent_loop(
                 if bak_improve:
                     restore_backup(bak_improve, resolved_test)
                 pending_verified_run = curr_run
+                pending_verified_eval = eval_report
                 history.append(
                     AgentIterationLog(
                         iteration=iteration,
@@ -563,6 +569,7 @@ def run_agent_loop(
                 if bak_improve:
                     restore_backup(bak_improve, resolved_test)
                 pending_verified_run = curr_run
+                pending_verified_eval = eval_report
                 history.append(
                     AgentIterationLog(
                         iteration=iteration,
@@ -592,6 +599,7 @@ def run_agent_loop(
                 if bak_improve:
                     restore_backup(bak_improve, resolved_test)
                 pending_verified_run = curr_run
+                pending_verified_eval = eval_report
                 history.append(
                     AgentIterationLog(
                         iteration=iteration,
@@ -701,6 +709,7 @@ def run_agent_loop(
                 if bak_improve:
                     restore_backup(bak_improve, resolved_test)
                 pending_verified_run = curr_run
+                pending_verified_eval = eval_report
                 rb_reason = (
                     "Bộ test bị fail sau khi append hàm test mới"
                     if not verify_run.all_tests_passed
@@ -722,6 +731,7 @@ def run_agent_loop(
             else:
                 last_run_result = verify_run
                 pending_verified_run = verify_run
+                eval_stale = True
                 ok_reason = (
                     f"Selective Accept: giữ lại {len(append_res.added_tests)} hàm test mới pass qua Safe Append"
                     if selective_used
@@ -740,9 +750,8 @@ def run_agent_loop(
                     )
                 )
 
-        # Nếu dừng sớm trước khi có last_eval_report (ví dụ dừng ở 3b do lỗi không sửa được hoặc vượt ngân sách),
-        # vẫn sinh EvalReport trạng thái cuối để trả về báo cáo chuẩn
-        if last_eval_report is None:
+        # Nếu dừng sớm trước khi có last_eval_report hoặc pha improve mới đã chấp nhận nhưng chưa kịp eval
+        if last_eval_report is None or eval_stale:
             final_run = last_run_result or run_tests(
                 target_file=validated_target,
                 config=work_config,
@@ -769,15 +778,19 @@ def run_agent_loop(
                     config_hash=compute_config_hash(work_config),
                     run_id=effective_run_id,
                 )
-                llm_fb = LLMAssessment(
-                    correctness=0.0,
-                    readability=0.0,
-                    maintainability=0.0,
-                    isolation=0.0,
-                    robustness=0.0,
-                    determinism=0.0,
-                    issues=[],
-                    summary=f"Bỏ qua bước chấm điểm LLM Judge do đã chạm trần ngân sách tài nguyên ({stop_reason}).",
+                llm_fb = (
+                    last_eval_report.llm_assessment
+                    if last_eval_report is not None
+                    else LLMAssessment(
+                        correctness=0.0,
+                        readability=0.0,
+                        maintainability=0.0,
+                        isolation=0.0,
+                        robustness=0.0,
+                        determinism=0.0,
+                        issues=[],
+                        summary=f"Bỏ qua bước chấm điểm LLM Judge do đã chạm trần ngân sách tài nguyên ({stop_reason}).",
+                    )
                 )
                 last_eval_report = build_eval_report(
                     meta=meta_fb,

@@ -102,6 +102,7 @@ def format_python_test_layout(
     const_blocks: list[str] = []
     def_blocks: list[str] = []
 
+    seen_leading_non_import = False
     for idx, node in enumerate(tree.body):
         s_ln, e_ln = _node_span(node)
         snippet = "\n".join(lines[s_ln - 1 : e_ln]).strip()
@@ -115,13 +116,15 @@ def format_python_test_layout(
             and isinstance(node.value.value, str)
         ):
             docstring_block = snippet
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        elif isinstance(node, (ast.Import, ast.ImportFrom)) and not seen_leading_non_import:
             if snippet not in seen_imports:
                 seen_imports.add(snippet)
                 import_blocks.append(snippet)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            seen_leading_non_import = True
             def_blocks.append(snippet)
         else:
+            seen_leading_non_import = True
             const_blocks.append(snippet)
 
     top_sections: list[str] = []

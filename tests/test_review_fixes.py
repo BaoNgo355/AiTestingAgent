@@ -608,3 +608,100 @@ def test_pass2_mutation_import_pkg_mod_and_quality_guard_and_runner_fixes(tmp_pa
     )
     assert rr_root.all_tests_passed is True
     assert Path(rr_root.test_file).resolve() == (tmp_path / "tests" / "test_svc.py").resolve()
+
+
+def test_pass3_regressions_and_edge_cases(tmp_path: Path) -> None:
+    from aitest.fixer import _indent_python_block, splice_fixed_test_functions
+    from aitest.llm.client import AntigravityServerError, _classify_sdk_exception
+
+    # 1. runner: _ANY_EXC_RE khớp khi có Captured stdout phía sau & _PYTEST_FOOTER_BANNER_RE không cắt === FAILURES ===
+    svc = tmp_path / "svc3.py"
+    svc.write_text("def boom():\n    return 1 / 0\n", encoding="utf-8")
+    t_svc = tmp_path / "test_svc3.py"
+    t_svc.write_text("def test_b():\n    boom()\n", encoding="utf-8")
+
+    out_with_cap = (
+        "=== FAILURES ===\n"
+        "test_svc3.py:2: in test_b\n"
+        "    boom()\n"
+        "svc3.py:2: in boom\n"
+        "    return 1 / 0\n"
+        "E   ZeroDivisionError: division by zero\n"
+        "--- Captured stdout call ---\n"
+        "debug print\n"
+    )
+    cat, _ = classify_pytest_error(exit_code=1, stdout=out_with_cap, stderr="", target_file=svc, test_file=t_svc)
+    assert cat == ErrorCategory.SOURCE_ERROR
+
+    # 2. mutation: parent __init__.py re-export CustomError không bị lệch class identity
+    pkg = tmp_path / "reexp"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("from .core import CustomErr, check\n", encoding="utf-8")
+    (pkg / "core.py").write_text(
+        "class CustomErr(Exception):\n"
+        "    pass\n\n"
+        "def check(x: int) -> int:\n"
+        "    if x < 0:\n"
+        "        raise CustomErr('neg')\n"
+        "    if x >= 10:\n"
+        "        return 1\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    t_reexp = tmp_path / "test_reexp.py"
+    t_reexp.write_text(
+        "import pytest\n"
+        "from reexp import CustomErr\n"
+        "from reexp.core import check\n\n"
+        "def test_err_and_val():\n"
+        "    with pytest.raises(CustomErr):\n"
+        "        check(-1)\n"
+        "    assert check(20) == 1\n",
+        encoding="utf-8",
+    )
+    m_res = run_mutation_testing(target_file=pkg / "core.py", test_file=t_reexp, config=AitestConfig(), project_root=tmp_path)
+    assert m_res.mutation_available is True
+    assert m_res.mutation_survived is not None and m_res.mutation_survived >= 1
+    assert any(m.line == 7 and ">= -> >" in m.mutation for m in m_res.survived_mutants)
+
+    # 3. fixer: multiline f-string không bị thụt lề sai trên Python 3.12+ & splice không chèn import sai dòng
+    fstr_fn = 'def test_f(self):\n    x = 1\n    s = f"""a\nb\n{x}\nc"""\n    assert s == "a\\nb\\n1\\nc"\n'
+    indented = _indent_python_block(fstr_fn, "    ")
+    assert "\nb\n{x}\nc\"\"\"" in indented
+
+    orig_with_appended_imp = (
+        "import pytest\n\n"
+        "def test_early():\n    assert 1 == 2\n\n"
+        "import json\n\n"
+        "def test_late():\n    assert json.loads('1') == 1\n"
+    )
+    spliced = splice_fixed_test_functions(
+        orig_with_appended_imp,
+        "import math\n\ndef test_early():\n    a = 1\n    b = 1\n    assert math.isclose(a, b)\n",
+        {"test_early"},
+    )
+    import ast
+    ast.parse(spliced)
+    assert spliced.index("import math") < spliced.index("def test_early")
+
+    # 4. quality_guard: không cho xóa assert không liên quan khi thêm match=...
+    old_qg = (
+        "import pytest\n\n"
+        "def test_x():\n"
+        "    assert side_effect == 42\n"
+        "    with pytest.raises(ValueError):\n"
+        "        fail()\n"
+    )
+    new_qg = (
+        "import pytest\n\n"
+        "def test_x():\n"
+        "    with pytest.raises(ValueError, match='bad'):\n"
+        "        fail()\n"
+    )
+    assert check_quality_guard(old_qg, new_qg).passed is False
+
+    # 5. config: .env quoted value + inline comment; client: không khớp nhầm số 404 trong request ID
+    env_p = tmp_path / ".env"
+    env_p.write_text('GEMINI_API_KEY="my-secret-key" # dev comment\n', encoding="utf-8")
+    assert load_config(dotenv_path=env_p).llm.api_key == "my-secret-key"
+    assert isinstance(_classify_sdk_exception(RuntimeError("transient error req_140499")), AntigravityServerError)

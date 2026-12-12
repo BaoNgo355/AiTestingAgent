@@ -27,7 +27,7 @@ class InventoryItem:
 
 
 def calculate_tiered_discount(subtotal: float, *, customer_tier: str = "standard") -> float:
-    """Tính tỷ lệ chiết khấu (0.0 .. 0.30) theo tổng giá trị đơn hàng và hạng khách hàng."""
+    """Tính tỷ lệ chiết khấu (0.0 .. 0.20) theo tổng giá trị đơn hàng và hạng khách hàng."""
     if subtotal < 0:
         raise ValueError("subtotal must be non-negative")
     tier = customer_tier.strip().lower()
@@ -48,7 +48,7 @@ def calculate_tiered_discount(subtotal: float, *, customer_tier: str = "standard
     elif tier == "gold":
         rate += 0.07
 
-    return round(min(rate, 0.25), 4)
+    return round(min(rate, 0.20), 4)
 
 
 class InventoryManager:

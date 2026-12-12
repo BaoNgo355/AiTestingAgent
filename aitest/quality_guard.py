@@ -595,7 +595,22 @@ def _analyze_function_assertion_diffs(
     ]
     new_asserts = [a for a in new_fn.assertions if a.kind == "assert"]
 
-    assert_pairs, _, extra_new_asserts = _pair_assertions_smart(old_asserts, new_asserts, by_exception=False)
+    assert_pairs, unmatched_old_asserts, extra_new_asserts = _pair_assertions_smart(
+        old_asserts, new_asserts, by_exception=False
+    )
+
+    for dropped_a in unmatched_old_asserts:
+        msg = f"Hàm `{old_fn.name}` bị xóa câu lệnh kiểm tra `{dropped_a.source}`"
+        reasons.append(msg)
+        diffs.append(
+            AssertionDiffEntry(
+                test_name=old_fn.name,
+                old_assertion=dropped_a.source,
+                new_assertion="<deleted>",
+                classification="weakened",
+                reason=msg,
+            )
+        )
 
     for old_a, new_a in [*raise_pairs, *assert_pairs]:
         entry = _compare_single_assertion_pair(old_fn.name, old_a, new_a)
