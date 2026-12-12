@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>aitest Report — examples/calculator.py</title>
+<style>
+  :root { --bg:#f8fafc; --card:#ffffff; --border:#e2e8f0; --text:#0f172a; --muted:#64748b; --blue:#2563eb; --green:#16a34a; --amber:#d97706; --red:#dc2626; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }
+  .container { max-width:1160px; margin:0 auto; display:flex; flex-direction:column; gap:18px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px; box-shadow:0 1px 2px rgba(15,23,42,0.04); }
+  .header-row { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:12px; }
+  h1 { margin:0 0 6px; font-size:22px; }
+  h2 { margin:0 0 14px; font-size:17px; border-bottom:1px solid var(--border); padding-bottom:8px; }
+  h3 { margin:14px 0 8px; font-size:15px; }
+  .muted { color:var(--muted); font-size:13px; }
+  .badge { padding:6px 14px; border-radius:999px; font-weight:700; font-size:13px; letter-spacing:0.03em; }
+  .badge-pass { background:#dcfce7; color:#166534; border:1px solid #86efac; }
+  .badge-warn { background:#fef3c7; color:#92400e; border:1px solid #fcd34d; }
+  .badge-fail { background:#fee2e2; color:#991b1b; border:1px solid #fca5a5; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; margin-bottom:10px; }
+  .chip { background:#f1f5f9; border:1px solid var(--border); border-radius:6px; padding:4px 10px; font-size:12.5px; }
+  .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:14px; }
+  .kpi { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+  .kpi-label { font-size:12.5px; color:var(--muted); font-weight:600; text-transform:uppercase; }
+  .kpi-val { font-size:28px; font-weight:800; margin:6px 0 4px; }
+  .kpi-sub { font-size:12.5px; color:var(--muted); }
+  .rubric-layout { display:grid; grid-template-columns:minmax(280px,350px) 1fr; gap:20px; align-items:center; }
+  @media (max-width:860px) { .rubric-layout { grid-template-columns:1fr; } }
+  table { width:100%; border-collapse:collapse; font-size:13.5px; }
+  th, td { border-bottom:1px solid var(--border); padding:8px 10px; text-align:left; vertical-align:middle; }
+  th { background:#f8fafc; font-weight:600; color:#334155; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .bar-track { width:120px; height:9px; background:#e2e8f0; border-radius:999px; overflow:hidden; }
+  .bar-fill { height:100%; border-radius:999px; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11.5px; font-weight:600; margin-left:4px; }
+  .pill-green { background:#dcfce7; color:#166534; }
+  .pill-amber { background:#fef3c7; color:#92400e; border:1px solid #f59e0b; }
+  .pill-red { background:#fee2e2; color:#991b1b; border:1px solid #ef4444; }
+  .alert-warn { background:#fffbeb; border:1px solid #fcd34d; color:#92400e; padding:10px 14px; border-radius:8px; font-size:13.5px; }
+  .summary-box { background:#eff6ff; border-left:4px solid var(--blue); padding:12px 16px; border-radius:6px; margin-bottom:14px; }
+  .issue-card { border:1px solid var(--border); border-radius:8px; padding:12px 14px; margin-bottom:10px; background:#fcfcfd; }
+  .issue-title { font-weight:700; margin-bottom:6px; color:#1e293b; }
+  .issue-desc, .issue-sug { margin:4px 0; font-size:13.5px; }
+  .code-viewer-wrap { max-height:480px; overflow:auto; border:1px solid var(--border); border-radius:8px; }
+  .code-viewer { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px; }
+  .code-viewer td { padding:2px 8px; border-bottom:1px solid #f1f5f9; }
+  .code-viewer td.ln { width:46px; text-align:right; color:#94a3b8; user-select:none; background:#f8fafc; border-right:1px solid var(--border); }
+  .code-viewer td.code-cell { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  .code-viewer pre { margin:0; white-space:pre-wrap; word-break:break-word; font-family:inherit; }
+  .line-mutant { background:#fffbeb; }
+  .line-uncovered { background:#fff1f2; }
+  .svg-center { display:flex; justify-content:center; padding:8px 0; }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px; background:#f1f5f9; padding:1px 5px; border-radius:4px; }
+  @media print { body { background:#fff; padding:0; } .card,.kpi { box-shadow:none; break-inside:avoid; } .code-viewer-wrap { max-height:none; } }
+</style>
+</head>
+<body>
+<div class="container">
+  <header class="card">
+    <div class="header-row">
+      <div>
+        <h1>Báo cáo Đánh giá Unit Test — <code>examples/calculator.py</code></h1>
+        <div class="muted">File test: <code>tests/test_calculator.py</code> &bull; Tạo lúc: 2026-11-28T05:36:44Z</div>
+      </div>
+      <span class="badge badge-pass">PASSED EVAL</span>
+    </div>
+    <div class="chips">
+      <span class="chip">Tool: <strong>aitest v4.0.0</strong></span>
+      <span class="chip">Model: <code>gemini-3.8-flash</code></span>
+      <span class="chip">Judge: <code>gemini-3.8-flash</code></span>
+      <span class="chip">Endpoint: <code>Gemini API</code></span>
+      <span class="chip">Run ID: <code>c59b3e7d-3cfa-407f-b38c-77674748a7f6</code></span>
+      <span class="chip">Conv ID: <code>130b8081cbcdc0261479bf92f437ab0c</code></span>
+    </div>
+    
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">Weighted Score</div>
+      <div class="kpi-val" style="color:#16a34a;">9.22 / 10</div>
+      <div class="kpi-sub">Ngưỡng đạt: 8.00</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Pass Rate</div>
+      <div class="kpi-val">100.00%</div>
+      <div class="kpi-sub">40 passed &bull; 0 failed &bull; 0 skipped (1147 ms)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Line Coverage</div>
+      <div class="kpi-val">100.00%</div>
+      <div class="kpi-sub">Missing lines: (Không có)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Mutation Score</div>
+      <div class="kpi-val">89.86%</div>
+      <div class="kpi-sub">Killed: 62 &bull; Survived: 7 &bull; Excluded: 0</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>2. Phân tích 8 Tiêu chí Rubric</h2>
+    <div class="rubric-layout">
+      <div class="svg-center"><svg viewBox="0 0 350 330" width="100%" style="max-width:350px;height:auto;" role="img" aria-label="Biểu đồ Radar 8 tiêu chí Rubric"><polygon points="175.0,138.0 194.1,145.9 202.0,165.0 194.1,184.1 175.0,192.0 155.9,184.1 148.0,165.0 155.9,145.9" fill="none" stroke="#e2e8f0" stroke-width="1" /><polygon points="175.0,111.0 213.2,126.8 229.0,165.0 213.2,203.2 175.0,219.0 136.8,203.2 121.0,165.0 136.8,126.8" fill="none" stroke="#e2e8f0" stroke-width="1" /><polygon points="175.0,84.0 232.3,107.7 256.0,165.0 232.3,222.3 175.0,246.0 117.7,222.3 94.0,165.0 117.7,107.7" fill="none" stroke="#e2e8f0" stroke-width="1" /><polygon points="175.0,57.0 251.4,88.6 283.0,165.0 251.4,241.4 175.0,273.0 98.6,241.4 67.0,165.0 98.6,88.6" fill="none" stroke="#e2e8f0" stroke-width="1" /><line x1="175.0" y1="165.0" x2="175.0" y2="57.0" stroke="#cbd5e1" stroke-width="1" /><line x1="175.0" y1="165.0" x2="251.4" y2="88.6" stroke="#cbd5e1" stroke-width="1" /><line x1="175.0" y1="165.0" x2="283.0" y2="165.0" stroke="#cbd5e1" stroke-width="1" /><line x1="175.0" y1="165.0" x2="251.4" y2="241.4" stroke="#cbd5e1" stroke-width="1" /><line x1="175.0" y1="165.0" x2="175.0" y2="273.0" stroke="#cbd5e1" stroke-width="1" /><line x1="175.0" y1="165.0" x2="98.6" y2="241.4" stroke="#cbd5e1" stroke-width="1" /><line x1="175.0" y1="165.0" x2="67.0" y2="165.0" stroke="#cbd5e1" stroke-width="1" /><line x1="175.0" y1="165.0" x2="98.6" y2="88.6" stroke="#cbd5e1" stroke-width="1" /><polygon points="175.0,70.0 251.4,88.6 272.1,165.0 245.3,235.3 175.0,256.8 98.6,241.4 81.0,165.0 98.6,88.6" fill="rgba(37, 99, 235, 0.18)" stroke="#2563eb" stroke-width="2.2" /><circle cx="175.0" cy="70.0" r="4" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" /><circle cx="251.4" cy="88.6" r="4" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" /><circle cx="272.1" cy="165.0" r="4" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" /><circle cx="245.3" cy="235.3" r="4" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" /><circle cx="175.0" cy="256.8" r="4" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" /><circle cx="98.6" cy="241.4" r="4" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" /><circle cx="81.0" cy="165.0" r="4" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" /><circle cx="98.6" cy="88.6" r="4" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" /><text x="175.0" y="31.1" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">Correctness (8.8)</text><text x="269.7" y="70.3" text-anchor="start" font-size="11" font-weight="600" fill="#334155">Line Coverage (10.0)</text><text x="308.9" y="165.0" text-anchor="start" font-size="11" font-weight="600" fill="#334155">Mutation Score (9.0)</text><text x="269.7" y="259.7" text-anchor="start" font-size="11" font-weight="600" fill="#334155">Readability (9.2)</text><text x="175.0" y="298.9" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">Maintainability (8.5)</text><text x="80.3" y="259.7" text-anchor="end" font-size="11" font-weight="600" fill="#334155">Isolation (10.0)</text><text x="41.1" y="165.0" text-anchor="end" font-size="11" font-weight="600" fill="#334155">Robustness (8.7)</text><text x="80.3" y="70.3" text-anchor="end" font-size="11" font-weight="600" fill="#334155">Determinism (10.0)</text></svg></div>
+      <table>
+        <thead><tr><th>Tiêu chí</th><th>Mức điểm</th><th class="num">Điểm</th><th class="num">Trọng số</th><th class="num">Hiệu dụng</th><th>Nguồn chấm</th><th>Ghi chú</th></tr></thead>
+        <tbody><tr><td><strong>Correctness</strong> <span class="muted">(correctness)</span> <span class="pill pill-amber">Capped</span></td><td><div class="bar-track"><div class="bar-fill" style="width:88.0%;background:#16a34a;"></div></div></td><td class="num"><strong>8.80</strong></td><td class="num">20%</td><td class="num">20.0%</td><td>LLM + Mutation Cap</td><td class="muted">Có áp dụng mutation cap</td></tr><tr><td><strong>Line Coverage</strong> <span class="muted">(coverage)</span></td><td><div class="bar-track"><div class="bar-fill" style="width:100.0%;background:#16a34a;"></div></div></td><td class="num"><strong>10.00</strong></td><td class="num">15%</td><td class="num">15.0%</td><td>Tool (pytest-cov)</td><td class="muted">-</td></tr><tr><td><strong>Mutation Score</strong> <span class="muted">(mutation)</span></td><td><div class="bar-track"><div class="bar-fill" style="width:89.9%;background:#16a34a;"></div></div></td><td class="num"><strong>8.99</strong></td><td class="num">20%</td><td class="num">20.0%</td><td>Tool (Mutation Engine)</td><td class="muted">-</td></tr><tr><td><strong>Readability</strong> <span class="muted">(readability)</span></td><td><div class="bar-track"><div class="bar-fill" style="width:92.0%;background:#16a34a;"></div></div></td><td class="num"><strong>9.20</strong></td><td class="num">10%</td><td class="num">10.0%</td><td>LLM Judge</td><td class="muted">-</td></tr><tr><td><strong>Maintainability</strong> <span class="muted">(maintainability)</span></td><td><div class="bar-track"><div class="bar-fill" style="width:85.0%;background:#16a34a;"></div></div></td><td class="num"><strong>8.50</strong></td><td class="num">10%</td><td class="num">10.0%</td><td>LLM Judge</td><td class="muted">-</td></tr><tr><td><strong>Isolation</strong> <span class="muted">(isolation)</span></td><td><div class="bar-track"><div class="bar-fill" style="width:100.0%;background:#16a34a;"></div></div></td><td class="num"><strong>10.00</strong></td><td class="num">10%</td><td class="num">10.0%</td><td>LLM Judge</td><td class="muted">-</td></tr><tr><td><strong>Robustness</strong> <span class="muted">(robustness)</span></td><td><div class="bar-track"><div class="bar-fill" style="width:87.0%;background:#16a34a;"></div></div></td><td class="num"><strong>8.70</strong></td><td class="num">8%</td><td class="num">8.0%</td><td>LLM Judge</td><td class="muted">-</td></tr><tr><td><strong>Determinism</strong> <span class="muted">(determinism)</span></td><td><div class="bar-track"><div class="bar-fill" style="width:100.0%;background:#16a34a;"></div></div></td><td class="num"><strong>10.00</strong></td><td class="num">7%</td><td class="num">7.0%</td><td>LLM Judge</td><td class="muted">-</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>3. Ngữ cảnh Mã nguồn &amp; Lỗ hổng Kiểm thử</h2>
+    <p class="muted">Dòng nền vàng là vị trí có <strong>Survived Mutant</strong>; dòng nền đỏ là <strong>UNCOVERED</strong> chưa được bộ test đi qua.</p>
+    <p class="muted">Không tìm thấy file nguồn trên đĩa để dựng khung xem mã nguồn đầy đủ. Dưới đây là danh sách vị trí ghi nhận trong báo cáo:</p><h3>Survived Mutants (7)</h3><table><thead><tr><th>Dòng</th><th>Phép đột biến</th></tr></thead><tbody><tr><td class="num">50</td><td><code>0 -&gt; 1</code></td></tr><tr><td class="num">52</td><td><code>&lt; -&gt; &lt;=</code></td></tr><tr><td class="num">56</td><td><code>&lt; -&gt; &lt;=</code></td></tr><tr><td class="num">95</td><td><code>* -&gt; /</code></td></tr><tr><td class="num">99</td><td><code>* -&gt; /</code></td></tr><tr><td class="num">102</td><td><code>* -&gt; /</code></td></tr><tr><td class="num">103</td><td><code>* -&gt; /</code></td></tr></tbody></table>
+  </section>
+
+  <section class="card">
+    <h2>4. Nhận xét &amp; Gợi ý Cải thiện từ LLM Judge</h2>
+    <div class="summary-box">Bộ test có chất lượng tốt: đặt tên hàm rõ ràng, kiểm tra chính xác cả giá trị trả về lẫn ngoại lệ (kiểu và thông điệp lỗi), độc lập hoàn toàn và tất định tuyệt đối, đạt 100% độ phủ dòng. Tuy nhiên vẫn còn điểm yếu quan trọng khiến 5 mutant không tương đương sống sót: `solve_quadratic` chỉ thử `a = 1` và `a = -1` nên không phát hiện lỗi `*` thành `/` ở `2 * a` và `4 * a * c`, và `power` chưa thử `exponent = 1`. Ngoài ra, một số hàm test gom nhiều assertion liên tiếp thay vì dùng `@pytest.mark.parametrize`.</div>
+    <div class="issue-card"><div class="issue-title">1. Thiếu kiểm thử hệ số |a| != 1 trong solve_quadratic</div><p class="issue-desc"><strong>Mô tả:</strong> Các test cho `solve_quadratic` chỉ sử dụng `a = 1` và `a = -1`, không kiểm tra trường hợp `|a| != 1` (như `a = 2` hoặc `a = 0.5`). Điều này khiến các phép tính `4 * a * c` và `2 * a` không phân biệt được phép nhân `*` và phép chia `/`, dẫn đến 4 mutant sống sót ở các dòng 95, 99, 102 và 103.</p><p class="issue-sug"><strong>Gợi ý:</strong> Bổ sung test case cho `solve_quadratic` với hệ số `a` khác `1` và `-1` (ví dụ `solve_quadratic(2, -10, 12)` cho nghiệm `(2.0, 3.0)` hoặc `solve_quadratic(2, -4, 2)` cho nghiệm kép `(1.0,)`).</p></div><div class="issue-card"><div class="issue-title">2. Thiếu kiểm thử số mũ bằng 1 và đầu vào chuỗi cho hàm power</div><p class="issue-desc"><strong>Mô tả:</strong> Hàm `power` chưa có test case nào với `exponent = 1` (và `base != 1`), dẫn đến mutant đổi `if exponent == 0:` thành `if exponent == 1:` ở dòng 50 sống sót. Ngoài ra chưa kiểm tra trường hợp `exponent` là chuỗi (khác với `factorial` có kiểm tra chuỗi).</p><p class="issue-sug"><strong>Gợi ý:</strong> Thêm test case cho `power(5, 1) == 5.0`, `power(-3, 1) == -3.0` và kiểm tra `TypeError` khi truyền `exponent` là chuỗi như `power(2, &quot;3&quot;)`.</p></div><div class="issue-card"><div class="issue-title">3. Lặp mã và gom nhiều trường hợp vào một hàm test thay vì dùng parametrize</div><p class="issue-desc"><strong>Mô tả:</strong> Nhiều hàm test gom nhiều trường hợp độc lập vào cùng một hàm (như `test_is_prime_odd_primes`, `test_is_prime_odd_composites`, `test_weighted_average_empty_inputs_raise_value_error`, `test_factorial_bool_raises_type_error`) bằng các lệnh `assert` hoặc `pytest.raises` liên tiếp. Nếu trường hợp đầu tiên thất bại, các trường hợp sau trong cùng hàm sẽ không được thực thi.</p><p class="issue-sug"><strong>Gợi ý:</strong> Sử dụng `@pytest.mark.parametrize` để tách các bộ dữ liệu kiểm thử thành các test case độc lập, giúp tăng khả năng bảo trì và báo cáo lỗi chi tiết hơn.</p></div><div class="issue-card"><div class="issue-title">4. Thiếu một số biến thể giá trị biên cho weighted_average và solve_quadratic</div><p class="issue-desc"><strong>Mô tả:</strong> Các test cho `weighted_average` chỉ kiểm tra danh sách `values` chứa các số dương, chưa kiểm tra trường hợp `values` có giá trị âm hoặc bằng 0 (khi trọng số hợp lệ), cũng như chưa kiểm tra kết quả khi `solve_quadratic` có `b = 0` và hai nghiệm thực phân biệt (ví dụ `solve_quadratic(2, 0, -8)`).</p><p class="issue-sug"><strong>Gợi ý:</strong> Bổ sung test case cho `weighted_average` với giá trị âm (ví dụ `weighted_average([-10.0, 10.0], [1.0, 1.0]) == 0.0`) và `solve_quadratic` với `b = 0` có nghiệm thực.</p></div>
+  </section>
+
+  
+</div>
+</body>
+</html>
+
